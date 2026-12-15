@@ -1,0 +1,27 @@
+name: Build Stage 4C Pawn Scanner
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'pawn_scan.cpp'
+      - '.github/workflows/build-pawn-scan.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile arm64 pawn_scan with Android NDK
+        run: |
+          CXX="${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang++"
+          "$CXX" -O2 -Wall -static-libstdc++ -o pawn_scan pawn_scan.cpp
+          "${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" pawn_scan
+
+      - name: Upload pawn_scan artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage4c-pawn-scan
+          path: pawn_scan
