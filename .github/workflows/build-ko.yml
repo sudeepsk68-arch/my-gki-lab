@@ -1,4 +1,4 @@
-/name: Build Stage 2 Test Module
+name: Build Stage 2 Test Module
 
 on:
   workflow_dispatch:
