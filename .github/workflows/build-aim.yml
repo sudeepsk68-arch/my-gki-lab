@@ -1,0 +1,27 @@
+name: Build Stage 5 Unified Client
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'kdisp_aim.cpp'
+      - '.github/workflows/build-aim.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile arm64 kdisp_aim with Android NDK
+        run: |
+          CXX="${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang++"
+          "$CXX" -O2 -Wall -static-libstdc++ -o kdisp_aim kdisp_aim.cpp -lEGL -lGLESv2 -landroid -ldl -lm
+          "${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" kdisp_aim
+
+      - name: Upload kdisp_aim artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage5-kdisp-aim
+          path: kdisp_aim
