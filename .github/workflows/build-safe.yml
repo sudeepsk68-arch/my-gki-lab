@@ -1,0 +1,27 @@
+name: Build Safe ESP
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'kdisp_safe.cpp'
+      - '.github/workflows/build-safe.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile arm64 kdisp_safe with Android NDK
+        run: |
+          CXX="${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang++"
+          "$CXX" -O2 -Wall -static-libstdc++ -o kdisp_safe kdisp_safe.cpp -lEGL -lGLESv2 -landroid -ldl -lm
+          "${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" kdisp_safe
+
+      - name: Upload kdisp_safe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: safe-kdisp-esp
+          path: kdisp_safe
