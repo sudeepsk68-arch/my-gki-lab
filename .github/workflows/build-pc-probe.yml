@@ -1,0 +1,27 @@
+name: Build PC & Weapon Probe
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'pc_probe.cpp'
+      - '.github/workflows/build-pc-probe.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile arm64 pc_probe with Android NDK
+        run: |
+          CXX="${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang++"
+          "$CXX" -O2 -Wall -static-libstdc++ -o pc_probe pc_probe.cpp -lm
+          "${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" pc_probe
+
+      - name: Upload pc_probe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pc-probe
+          path: pc_probe
