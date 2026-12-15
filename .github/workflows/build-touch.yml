@@ -1,0 +1,27 @@
+name: Build Stage 3A Touch Test
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'touch_test.cpp'
+      - '.github/workflows/build-touch.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile arm64 touch_test with Android NDK
+        run: |
+          CXX="${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang++"
+          "$CXX" -O2 -Wall -static-libstdc++ -o touch_test touch_test.cpp
+          "${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" touch_test
+
+      - name: Upload touch_test artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage3a-touch-test
+          path: touch_test
