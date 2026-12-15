@@ -91,7 +91,7 @@ static pid_t find_pid(const char *pkg) {
 
 static bool read_fname(uint64_t gnames_arr, uint32_t id, char *out, size_t max_len) {
     out[0] = '\0';
-    if (!is_valid_ptr(gnames_arr) || id == 0 || id > 450000) return false;
+    if (!is_valid_ptr(gnames_arr) || id == 0 || id > 2000000) return false;
     uint64_t chunk = read_val<uint64_t>(gnames_arr + static_cast<uint64_t>(id / 0x4000) * 8ULL);
     if (!is_valid_ptr(chunk)) return false;
     uint64_t entry = read_val<uint64_t>(chunk + static_cast<uint64_t>(id % 0x4000) * 8ULL);
@@ -122,7 +122,8 @@ static bool is_boring_actor(const char *n) {
 static bool is_real_pawn(const char *n) {
     if (strstr(n, "Mgr") || strstr(n, "Manager") || strstr(n, "Component") ||
         strstr(n, "Controller") || strstr(n, "State") || strstr(n, "Mode") ||
-        strstr(n, "HUD") || strstr(n, "Spawner") || strstr(n, "Proxy")) {
+        strstr(n, "HUD") || strstr(n, "Spawner") || strstr(n, "Proxy") ||
+        strstr(n, "Data") || strstr(n, "Camera") || strstr(n, "Anim")) {
         return false;
     }
     return (strstr(n, "PlayerPawn") != nullptr ||
@@ -132,7 +133,8 @@ static bool is_real_pawn(const char *n) {
             strstr(n, "TrainingAI") != nullptr ||
             strstr(n, "ShooterCharacter") != nullptr ||
             strstr(n, "AICharacter") != nullptr ||
-            strstr(n, "BotPawn") != nullptr);
+            strstr(n, "BotPawn") != nullptr ||
+            strstr(n, "Character_C") != nullptr);
 }
 
 static bool w2s(const float m[16], float x, float y, float z, float &sx, float &sy) {
@@ -296,28 +298,18 @@ int main() {
         return 1;
     }
 
+    uint32_t wid = read_val<uint32_t>(uworld + 0x18ULL);
     char wname[96];
-    if (read_fname(gnames, read_val<uint32_t>(uworld + 0x18ULL), wname, sizeof(wname))) {
-        printf("UWorld: %s (0x%llX)\n", wname, static_cast<unsigned long long>(clean_ptr(uworld)));
+    if (read_fname(gnames, wid, wname, sizeof(wname))) {
+        printf("UWorld: %s (id=%u)\n", wname, wid);
+    } else {
+        printf("UWorld: <unresolved id=%u>\n", wid);
     }
 
-    // 1. Inspect key UWorld UObject pointers (GameState, NetDriver, GameInstance, etc.)
-    for (uint32_t off = 0x30; off <= 0x200; off += 8) {
-        uint64_t obj = read_val<uint64_t>(uworld + off);
-        if (!is_valid_ptr(obj)) continue;
-        char oname[96];
-        if (read_fname(gnames, read_val<uint32_t>(obj + 0x18ULL), oname, sizeof(oname))) {
-            if (strstr(oname, "Level") || strstr(oname, "Game") || strstr(oname, "Net") ||
-                strstr(oname, "State") || strstr(oname, "Inst") || strstr(oname, "Mode")) {
-                printf("  UWorld+0x%X: %s\n", off, oname);
-            }
-        }
-    }
-
-    // 2. Locate UWorld->Levels (TArray<ULevel*> where Levels[0] == PersistentLevel)
+    // Locate UWorld->Levels across wider offset range
     uint64_t levels_arr = 0;
     int32_t levels_cnt = 0;
-    for (uint32_t loff = 0x100; loff <= 0x200; loff += 8) {
+    for (uint32_t loff = 0x30; loff <= 0x240; loff += 8) {
         uint64_t lptr = read_val<uint64_t>(uworld + loff);
         int32_t lcnt = read_val<int32_t>(uworld + loff + 8ULL);
         int32_t lmax = read_val<int32_t>(uworld + loff + 12ULL);
@@ -332,7 +324,6 @@ int main() {
         }
     }
 
-    // 3. Scan PersistentLevel + any streaming SubLevels
     int pawns_dumped = 0;
     int shown_names = 0;
     int total_levels = (levels_cnt > 0) ? levels_cnt : 1;
@@ -347,26 +338,30 @@ int main() {
         int32_t count = read_val<int32_t>(cur_lvl + 0xA8ULL);
         if (!is_valid_ptr(actors) || count <= 0 || count > 15000) continue;
 
-        if (lv == 0 || count > 20) {
-            printf("Level[%d] actors=%d\n", lv, count);
-        }
-
+        int valid_acts = 0, named_acts = 0;
+        uint32_t max_fid = 0;
         for (int i = 0; i < count; ++i) {
             uint64_t act = read_val<uint64_t>(actors + static_cast<uint64_t>(i) * 8ULL);
             if (!is_valid_ptr(act)) continue;
+            ++valid_acts;
+            uint32_t fid = read_val<uint32_t>(act + 0x18ULL);
+            if (fid > max_fid && fid < 10000000) max_fid = fid;
             char name[96];
-            if (!read_fname(gnames, read_val<uint32_t>(act + 0x18ULL), name, sizeof(name))) continue;
+            if (!read_fname(gnames, fid, name, sizeof(name))) continue;
+            ++named_acts;
 
             if (is_real_pawn(name)) {
                 if (pawns_dumped < 2) {
                     dump_pawn_fields(act, name, vmat);
                     ++pawns_dumped;
                 }
-            } else if (lv == 0 && shown_names < 18 && !is_boring_actor(name)) {
-                printf("  L0[%d]: %s\n", i, name);
+            } else if (shown_names < 20 && !is_boring_actor(name)) {
+                printf("  L%d[%d](id=%u): %s\n", lv, i, fid, name);
                 ++shown_names;
             }
         }
+        printf("Level[%d] total=%d valid=%d named=%d max_fid=%u\n",
+               lv, count, valid_acts, named_acts, max_fid);
     }
 
     close(g_fd);
