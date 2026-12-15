@@ -6,7 +6,6 @@
 #include <dlfcn.h>
 #include <unistd.h>
 
-// Non-trivial copy/dtor matches android::sp<T> ARM64 indirect return ABI (x8).
 struct StrongPtr {
     void *ptr;
     StrongPtr() : ptr(nullptr) {}
@@ -24,10 +23,9 @@ static bool load_sym(void *lib, const char *sym, T &out) {
     return true;
 }
 
- static ANativeWindow *extract_native_window(void *surface_obj) {
+static ANativeWindow *extract_native_window(void *surface_obj) {
     if (!surface_obj) return nullptr;
-    // ANDROID_NATIVE_WINDOW_MAGIC = '_wnd' (0x5f776e64)
-    constexpr uint32_t kWinMagic = 0x5f776e64;
+    constexpr uint32_t kWinMagic = 0x5f776e64; // '_wnd'
     auto *base = reinterpret_cast<uint8_t *>(surface_obj);
     for (size_t off = 0; off <= 256; off += 4) {
         uint32_t magic = 0;
@@ -37,22 +35,18 @@ static bool load_sym(void *lib, const char *sym, T &out) {
             return reinterpret_cast<ANativeWindow *>(base + off);
         }
     }
-    printf("Surface header dump:");
-    for (size_t off = 0; off < 64; off += 4) {
-        uint32_t word = 0;
-        memcpy(&word, base + off, sizeof(word));
-        printf(" %08x", word);
-    }
-    printf("\n");
     return nullptr;
 }
 
-
-static void draw_test_frame(ANativeWindow *win, int32_t w, int32_t h) {
+static void draw_test_frame(ANativeWindow *win, bool log_once) {
     ANativeWindow_Buffer buf{};
     if (ANativeWindow_lock(win, &buf, nullptr) != 0 || !buf.bits) {
         printf("FAIL: ANativeWindow_lock failed\n");
         return;
+    }
+    if (log_once) {
+        printf("Locked buffer: %dx%d stride=%d format=%d\n",
+               buf.width, buf.height, buf.stride, buf.format);
     }
 
     auto *px = reinterpret_cast<uint32_t *>(buf.bits);
@@ -60,21 +54,20 @@ static void draw_test_frame(ANativeWindow *win, int32_t w, int32_t h) {
         memset(px + y * buf.stride, 0, static_cast<size_t>(buf.width) * sizeof(uint32_t));
     }
 
-    // RGBA_8888 little-endian (ABGR): bright opaque green
+    // RGBA_8888 little-endian (ABGR): bright opaque green & red
     constexpr uint32_t kGreen = 0xFF00FF40;
     constexpr uint32_t kRed   = 0xFF2020FF;
 
     int32_t cx = buf.width / 2;
     int32_t cy = buf.height / 2;
-    int32_t half = 200;
-    int32_t thick = 6;
+    int32_t half = 220;
+    int32_t thick = 8;
 
     int32_t x0 = (cx - half > 0) ? cx - half : 0;
     int32_t x1 = (cx + half < buf.width) ? cx + half : buf.width - 1;
     int32_t y0 = (cy - half > 0) ? cy - half : 0;
     int32_t y1 = (cy + half < buf.height) ? cy + half : buf.height - 1;
 
-    // Draw green border box
     for (int32_t y = y0; y <= y1; ++y) {
         bool horiz_edge = (y < y0 + thick) || (y > y1 - thick);
         for (int32_t x = x0; x <= x1; ++x) {
@@ -85,8 +78,7 @@ static void draw_test_frame(ANativeWindow *win, int32_t w, int32_t h) {
         }
     }
 
-    // Draw red center crosshair
-    for (int32_t d = -24; d <= 24; ++d) {
+    for (int32_t d = -30; d <= 30; ++d) {
         if (cx + d >= 0 && cx + d < buf.width) {
             px[cy * buf.stride + (cx + d)] = kRed;
             if (cy + 1 < buf.height) px[(cy + 1) * buf.stride + (cx + d)] = kRed;
@@ -101,13 +93,16 @@ static void draw_test_frame(ANativeWindow *win, int32_t w, int32_t h) {
 }
 
 int main() {
-    void *libutils = dlopen("/system/lib64/libutils.so", RTLD_NOW);
-    void *libgui = dlopen("/system/lib64/libgui.so", RTLD_NOW);
-    if (!libutils || !libgui) {
+    void *libbinder = dlopen("/system/lib64/libbinder.so", RTLD_NOW);
+    void *libutils  = dlopen("/system/lib64/libutils.so", RTLD_NOW);
+    void *libgui    = dlopen("/system/lib64/libgui.so", RTLD_NOW);
+    if (!libbinder || !libutils || !libgui) {
         printf("FAIL: dlopen failed: %s\n", dlerror());
         return 1;
     }
 
+    using PsSelfFn = void *(*)();
+    using PsStartPoolFn = void (*)(void *);
     using String8CtorFn = void (*)(void *, const char *);
     using IncStrongFn = void (*)(const void *, const void *);
     using SccCtorFn = void (*)(void *);
@@ -118,45 +113,62 @@ int main() {
     using GetSurfaceFn = StrongPtr (*)(void *);
     using TxCtorFn = void (*)(void *);
     using TxSetLayerFn = void *(*)(void *, const StrongPtr *, int32_t);
+    using TxSetLayerStackFn = void *(*)(void *, const StrongPtr *, uint32_t);
     using TxSetPosFn = void *(*)(void *, const StrongPtr *, float, float);
+    using TxSetCropFn = void *(*)(void *, const StrongPtr *, const int32_t *);
     using TxSetAlphaFn = void *(*)(void *, const StrongPtr *, float);
     using TxSetFlagsFn = void *(*)(void *, const StrongPtr *, uint32_t, uint32_t);
+    using TxSetTrustedFn = void *(*)(void *, const StrongPtr *, bool);
+    using TxShowFn = void *(*)(void *, const StrongPtr *);
     using TxApplyFn = int32_t (*)(void *, bool, bool);
 
+    PsSelfFn ps_self = nullptr;
+    PsStartPoolFn ps_start_pool = nullptr;
     String8CtorFn str8_ctor = nullptr;
     IncStrongFn inc_strong = nullptr;
     SccCtorFn scc_ctor = nullptr;
     MetaCtorFn meta_ctor = nullptr;
     CreateSurfaceCheckedFn create_checked = nullptr;
     GetSurfaceFn get_surface = nullptr;
-    GetSurfaceFn create_surface_fallback = nullptr;
     TxCtorFn tx_ctor = nullptr;
     TxSetLayerFn tx_set_layer = nullptr;
+    TxSetLayerStackFn tx_set_stack = nullptr;
     TxSetPosFn tx_set_pos = nullptr;
+    TxSetCropFn tx_set_crop = nullptr;
     TxSetAlphaFn tx_set_alpha = nullptr;
     TxSetFlagsFn tx_set_flags = nullptr;
+    TxSetTrustedFn tx_set_trusted = nullptr;
+    TxShowFn tx_show = nullptr;
     TxApplyFn tx_apply = nullptr;
 
     bool ok = true;
-    ok &= load_sym(libutils, "_ZN7android7String8C1EPKc", str8_ctor);
-    ok &= load_sym(libutils, "_ZNK7android7RefBase9incStrongEPKv", inc_strong);
-    ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClientC1Ev", scc_ctor);
-    ok &= load_sym(libgui, "_ZN7android3gui13LayerMetadataC1Ev", meta_ctor);
+    ok &= load_sym(libbinder, "_ZN7android12ProcessState4selfEv", ps_self);
+    ok &= load_sym(libbinder, "_ZN7android12ProcessState15startThreadPoolEv", ps_start_pool);
+    ok &= load_sym(libutils,  "_ZN7android7String8C1EPKc", str8_ctor);
+    ok &= load_sym(libutils,  "_ZNK7android7RefBase9incStrongEPKv", inc_strong);
+    ok &= load_sym(libgui,    "_ZN7android21SurfaceComposerClientC1Ev", scc_ctor);
+    ok &= load_sym(libgui,    "_ZN7android3gui13LayerMetadataC1Ev", meta_ctor);
     ok &= load_sym(
         libgui,
         "_ZN7android21SurfaceComposerClient20createSurfaceCheckedERKNS_7String8EjjiPNS_2spINS_14SurfaceControlEEEiRKNS4_INS_7IBinderEEENS_3gui13LayerMetadataEPj",
         create_checked);
     ok &= load_sym(libgui, "_ZN7android14SurfaceControl10getSurfaceEv", get_surface);
-    ok &= load_sym(libgui, "_ZN7android14SurfaceControl13createSurfaceEv", create_surface_fallback);
     ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11TransactionC1Ev", tx_ctor);
     ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11Transaction8setLayerERKNS_2spINS_14SurfaceControlEEEi", tx_set_layer);
+    ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11Transaction13setLayerStackERKNS_2spINS_14SurfaceControlEEE2ui10LayerStack", tx_set_stack);
     ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11Transaction11setPositionERKNS_2spINS_14SurfaceControlEEEff", tx_set_pos);
+    ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11Transaction7setCropERKNS_2spINS_14SurfaceControlEEEERKNS_4RectE", tx_set_crop);
     ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11Transaction8setAlphaERKNS_2spINS_14SurfaceControlEEEf", tx_set_alpha);
     ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11Transaction8setFlagsERKNS_2spINS_14SurfaceControlEEEjj", tx_set_flags);
+    ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11Transaction17setTrustedOverlayERKNS_2spINS_14SurfaceControlEEEb", tx_set_trusted);
+    ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11Transaction4showERKNS_2spINS_14SurfaceControlEEE", tx_show);
     ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11Transaction5applyEbb", tx_apply);
     if (!ok) return 1;
 
-    // Heap-allocate SurfaceComposerClient and trigger onFirstRef() via incStrong
+    // Start Binder thread pool so BLASTBufferQueue latches frames on Android 16
+    void *ps = ps_self();
+    if (ps) ps_start_pool(ps);
+
     void *client = calloc(1, 1024);
     scc_ctor(client);
     inc_strong(client, client);
@@ -179,39 +191,36 @@ int main() {
         printf("FAIL: createSurfaceChecked err=%d sc=%p\n", err, sc.ptr);
         return 1;
     }
-    printf("SurfaceControl created: %p (PASS)\n", sc.ptr);
 
-    // Show overlay on top (z = INT32_MAX, clear eLayerHidden = 0x01)
+    const int32_t crop[4] = {0, 0, static_cast<int32_t>(kW), static_cast<int32_t>(kH)};
     void *tx = calloc(1, 4096);
     tx_ctor(tx);
     tx_set_layer(tx, &sc, 0x7fffffff);
+    tx_set_stack(tx, &sc, 0);
     tx_set_pos(tx, &sc, 0.0f, 0.0f);
+    tx_set_crop(tx, &sc, crop);
     tx_set_alpha(tx, &sc, 1.0f);
+    tx_set_trusted(tx, &sc, true);
     tx_set_flags(tx, &sc, 0, 1);
+    tx_show(tx, &sc);
     err = tx_apply(tx, true, false);
-    printf("Transaction apply err=%d\n", err);
+    printf("SurfaceControl=%p Transaction apply err=%d\n", sc.ptr, err);
 
     StrongPtr surf = get_surface(sc.ptr);
-    if (!surf.ptr) {
-        surf = create_surface_fallback(sc.ptr);
-    }
-    if (!surf.ptr) {
-        printf("FAIL: SurfaceControl::getSurface returned null\n");
-        return 1;
-    }
-
     ANativeWindow *win = extract_native_window(surf.ptr);
     if (!win) {
-        printf("FAIL: ANativeWindow magic not found in Surface %p\n", surf.ptr);
+        printf("FAIL: ANativeWindow not found\n");
         return 1;
     }
 
     ANativeWindow_setBuffersGeometry(win, kW, kH, WINDOW_FORMAT_RGBA_8888);
-    printf("Drawing green box + red crosshair for 8 seconds (try tapping screen)...\n");
-    draw_test_frame(win, kW, kH);
+    printf("Drawing green box + red crosshair for 8 seconds...\n");
+    for (int f = 0; f < 3; ++f) {
+        draw_test_frame(win, f == 0);
+        usleep(50000);
+    }
     sleep(8);
 
-    // Hide cleanly before exiting
     void *tx_hide = calloc(1, 4096);
     tx_ctor(tx_hide);
     tx_set_flags(tx_hide, &sc, 1, 1);
