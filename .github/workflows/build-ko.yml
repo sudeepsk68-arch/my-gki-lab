@@ -1,0 +1,36 @@
+/name: Build Stage 2 Test Module
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'hello.c'
+      - 'Makefile'
+      - '.github/workflows/build-ko.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile hello.ko with Android 12 5.10 DDK
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/src" \
+            -w /src \
+            ghcr.io/ylarod/ddk-min:android12-5.10 \
+            bash -lc '
+              KDIR="${KDIR:-$(ls -d /opt/ddk/kdir/* 2>/dev/null | head -n 1)}"
+              echo "Using KDIR=$KDIR"
+              make -C "$KDIR" M=/src ARCH=arm64 LLVM=1 modules
+              llvm-strip --strip-debug /src/hello.ko || true
+              strings /src/hello.ko | grep -E "vermagic=|license=" || true
+            '
+
+      - name: Upload hello.ko artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hello-ko-android12-5.10
+          path: hello.ko
