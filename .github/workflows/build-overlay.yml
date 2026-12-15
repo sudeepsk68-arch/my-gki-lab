@@ -1,0 +1,27 @@
+name: Build Stage 3B Overlay Test
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'overlay_test.cpp'
+      - '.github/workflows/build-overlay.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile arm64 overlay_test with Android NDK
+        run: |
+          CXX="${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang++"
+          "$CXX" -O2 -Wall -static-libstdc++ -o overlay_test overlay_test.cpp -landroid -ldl
+          "${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" overlay_test
+
+      - name: Upload overlay_test artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage3b-overlay-test
+          path: overlay_test
