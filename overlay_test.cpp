@@ -1,3 +1,5 @@
+#include <EGL/egl.h>
+#include <GLES2/gl2.h>
 #include <android/native_window.h>
 #include <cstdint>
 #include <cstdio>
@@ -6,7 +8,6 @@
 #include <dlfcn.h>
 #include <unistd.h>
 
-// Matches android::sp<T> ARM64 indirect return ABI (x8)
 struct StrongPtr {
     void *ptr;
     StrongPtr() : ptr(nullptr) {}
@@ -39,59 +40,20 @@ static ANativeWindow *extract_native_window(void *surface_obj) {
     return nullptr;
 }
 
-static bool draw_test_frame(ANativeWindow *win, bool log_once) {
-    ANativeWindow_Buffer buf{};
-    if (ANativeWindow_lock(win, &buf, nullptr) != 0 || !buf.bits) {
-        printf("FAIL: ANativeWindow_lock failed\n");
-        return false;
-    }
-    if (log_once) {
-        printf("Locked buffer: %dx%d stride=%d format=%d\n",
-               buf.width, buf.height, buf.stride, buf.format);
-    }
+static void fill_rect(int x, int y, int w, int h, float r, float g, float b, float a) {
+    glScissor(x, y, w, h);
+    glClearColor(r, g, b, a);
+    glClear(GL_COLOR_BUFFER_BIT);
+}
 
-    auto *px = reinterpret_cast<uint32_t *>(buf.bits);
-    for (int32_t y = 0; y < buf.height; ++y) {
-        memset(px + y * buf.stride, 0, static_cast<size_t>(buf.width) * sizeof(uint32_t));
-    }
-
-    // RGBA_8888 little-endian (ABGR): bright opaque green & red
-    constexpr uint32_t kGreen = 0xFF00FF40;
-    constexpr uint32_t kRed   = 0xFF2020FF;
-
-    int32_t cx = buf.width / 2;
-    int32_t cy = buf.height / 2;
-    int32_t half = 220;
-    int32_t thick = 8;
-
-    int32_t x0 = (cx - half > 0) ? cx - half : 0;
-    int32_t x1 = (cx + half < buf.width) ? cx + half : buf.width - 1;
-    int32_t y0 = (cy - half > 0) ? cy - half : 0;
-    int32_t y1 = (cy + half < buf.height) ? cy + half : buf.height - 1;
-
-    for (int32_t y = y0; y <= y1; ++y) {
-        bool horiz_edge = (y < y0 + thick) || (y > y1 - thick);
-        for (int32_t x = x0; x <= x1; ++x) {
-            bool vert_edge = (x < x0 + thick) || (x > x1 - thick);
-            if (horiz_edge || vert_edge) {
-                px[y * buf.stride + x] = kGreen;
-            }
-        }
-    }
-
-    for (int32_t d = -30; d <= 30; ++d) {
-        if (cx + d >= 0 && cx + d < buf.width) {
-            px[cy * buf.stride + (cx + d)] = kRed;
-            if (cy + 1 < buf.height) px[(cy + 1) * buf.stride + (cx + d)] = kRed;
-        }
-        if (cy + d >= 0 && cy + d < buf.height) {
-            px[(cy + d) * buf.stride + cx] = kRed;
-            if (cx + 1 < buf.width) px[(cy + d) * buf.stride + (cx + 1)] = kRed;
-        }
-    }
-
-    ANativeWindow_unlockAndPost(win);
-    return true;
+static void draw_box(int cx, int cy, int half, int thick, float r, float g, float b, float a) {
+    int x0 = cx - half;
+    int y0 = cy - half;
+    int size = half * 2;
+    fill_rect(x0, y0, size, thick, r, g, b, a);
+    fill_rect(x0, y0 + size - thick, size, thick, r, g, b, a);
+    fill_rect(x0, y0, thick, size, r, g, b, a);
+    fill_rect(x0 + size - thick, y0, thick, size, r, g, b, a);
 }
 
 int main() {
@@ -167,7 +129,6 @@ int main() {
     ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11Transaction5applyEbb", tx_apply);
     if (!ok) return 1;
 
-    // Start Binder thread pool so BLASTBufferQueue latches frames on Android 16
     StrongPtr ps = ps_self();
     if (ps.ptr) ps_start_pool(ps.ptr);
 
@@ -181,7 +142,8 @@ int main() {
     alignas(16) uint8_t meta_buf[256] = {0};
     meta_ctor(meta_buf);
 
-    constexpr uint32_t kW = 1600;
+    // Square 2560x2560 covers full screen in both landscape and portrait
+    constexpr uint32_t kW = 2560;
     constexpr uint32_t kH = 2560;
     StrongPtr sc{};
     StrongPtr no_parent{};
@@ -215,12 +177,76 @@ int main() {
         return 1;
     }
 
-    ANativeWindow_setBuffersGeometry(win, kW, kH, WINDOW_FORMAT_RGBA_8888);
-    printf("Drawing green box + red crosshair for 8 seconds...\n");
-    for (int f = 0; f < 16; ++f) {
-        if (!draw_test_frame(win, f == 0)) break;
-        usleep(500000);
+    EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    if (dpy == EGL_NO_DISPLAY || !eglInitialize(dpy, nullptr, nullptr)) {
+        printf("FAIL: eglInitialize failed (0x%x)\n", eglGetError());
+        return 1;
     }
+
+    const EGLint cfg_attribs[] = {
+        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+        EGL_RED_SIZE, 8,
+        EGL_GREEN_SIZE, 8,
+        EGL_BLUE_SIZE, 8,
+        EGL_ALPHA_SIZE, 8,
+        EGL_NONE
+    };
+    EGLConfig cfg = nullptr;
+    EGLint num_cfg = 0;
+    if (!eglChooseConfig(dpy, cfg_attribs, &cfg, 1, &num_cfg) || num_cfg < 1) {
+        printf("FAIL: eglChooseConfig failed (0x%x)\n", eglGetError());
+        return 1;
+    }
+
+    EGLint format = 0;
+    eglGetConfigAttrib(dpy, cfg, EGL_NATIVE_VISUAL_ID, &format);
+    ANativeWindow_setBuffersGeometry(win, kW, kH, format);
+
+    EGLSurface egl_surf = eglCreateWindowSurface(dpy, cfg, win, nullptr);
+    if (egl_surf == EGL_NO_SURFACE) {
+        printf("FAIL: eglCreateWindowSurface failed (0x%x)\n", eglGetError());
+        return 1;
+    }
+
+    const EGLint ctx_attribs[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+    EGLContext egl_ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ctx_attribs);
+    if (egl_ctx == EGL_NO_CONTEXT || !eglMakeCurrent(dpy, egl_surf, egl_surf, egl_ctx)) {
+        printf("FAIL: eglCreateContext/MakeCurrent failed (0x%x)\n", eglGetError());
+        return 1;
+    }
+
+    EGLint sw = 0, sh = 0;
+    eglQuerySurface(dpy, egl_surf, EGL_WIDTH, &sw);
+    eglQuerySurface(dpy, egl_surf, EGL_HEIGHT, &sh);
+    printf("EGL GPU Overlay PASS: %dx%d (rendering 8 seconds...)\n", sw, sh);
+
+    glViewport(0, 0, sw, sh);
+    for (int f = 0; f < 160; ++f) {
+        glDisable(GL_SCISSOR_TEST);
+        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+
+        glEnable(GL_SCISSOR_TEST);
+        // Green box + red crosshair at (1280, 800)
+        draw_box(1280, 800, 180, 10, 0.0f, 1.0f, 0.25f, 1.0f);
+        fill_rect(1240, 796, 80, 8, 1.0f, 0.1f, 0.1f, 1.0f);
+        fill_rect(1276, 760, 8, 80, 1.0f, 0.1f, 0.1f, 1.0f);
+
+        // Cyan box at (800, 1280)
+        draw_box(800, 1280, 180, 10, 0.0f, 1.0f, 1.0f, 1.0f);
+
+        // Yellow origin marker near (100, 100)
+        fill_rect(100, 100, 90, 90, 1.0f, 1.0f, 0.0f, 1.0f);
+
+        eglSwapBuffers(dpy, egl_surf);
+        usleep(50000);
+    }
+
+    eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    eglDestroySurface(dpy, egl_surf);
+    eglDestroyContext(dpy, egl_ctx);
+    eglTerminate(dpy);
 
     void *tx_hide = calloc(1, 4096);
     tx_ctor(tx_hide);
