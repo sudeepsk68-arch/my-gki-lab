@@ -6,6 +6,7 @@
 #include <dlfcn.h>
 #include <unistd.h>
 
+// Matches android::sp<T> ARM64 indirect return ABI (x8)
 struct StrongPtr {
     void *ptr;
     StrongPtr() : ptr(nullptr) {}
@@ -38,11 +39,11 @@ static ANativeWindow *extract_native_window(void *surface_obj) {
     return nullptr;
 }
 
-static void draw_test_frame(ANativeWindow *win, bool log_once) {
+static bool draw_test_frame(ANativeWindow *win, bool log_once) {
     ANativeWindow_Buffer buf{};
     if (ANativeWindow_lock(win, &buf, nullptr) != 0 || !buf.bits) {
         printf("FAIL: ANativeWindow_lock failed\n");
-        return;
+        return false;
     }
     if (log_once) {
         printf("Locked buffer: %dx%d stride=%d format=%d\n",
@@ -90,6 +91,7 @@ static void draw_test_frame(ANativeWindow *win, bool log_once) {
     }
 
     ANativeWindow_unlockAndPost(win);
+    return true;
 }
 
 int main() {
@@ -101,7 +103,7 @@ int main() {
         return 1;
     }
 
-    using PsSelfFn = void *(*)();
+    using PsSelfFn = StrongPtr (*)();
     using PsStartPoolFn = void (*)(void *);
     using String8CtorFn = void (*)(void *, const char *);
     using IncStrongFn = void (*)(const void *, const void *);
@@ -155,7 +157,6 @@ int main() {
     ok &= load_sym(libgui, "_ZN7android14SurfaceControl10getSurfaceEv", get_surface);
     ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11TransactionC1Ev", tx_ctor);
     ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11Transaction8setLayerERKNS_2spINS_14SurfaceControlEEEi", tx_set_layer);
-    ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11Transaction13setLayerStackERKNS_2spINS_14SurfaceControlEEE2ui10LayerStackE", tx_set_stack);
     ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11Transaction13setLayerStackERKNS_2spINS_14SurfaceControlEEENS_2ui10LayerStackE", tx_set_stack);
     ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11Transaction11setPositionERKNS_2spINS_14SurfaceControlEEEff", tx_set_pos);
     ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11Transaction7setCropERKNS_2spINS_14SurfaceControlEEERKNS_4RectE", tx_set_crop);
@@ -167,8 +168,8 @@ int main() {
     if (!ok) return 1;
 
     // Start Binder thread pool so BLASTBufferQueue latches frames on Android 16
-    void *ps = ps_self();
-    if (ps) ps_start_pool(ps);
+    StrongPtr ps = ps_self();
+    if (ps.ptr) ps_start_pool(ps.ptr);
 
     void *client = calloc(1, 1024);
     scc_ctor(client);
@@ -216,11 +217,10 @@ int main() {
 
     ANativeWindow_setBuffersGeometry(win, kW, kH, WINDOW_FORMAT_RGBA_8888);
     printf("Drawing green box + red crosshair for 8 seconds...\n");
-    for (int f = 0; f < 3; ++f) {
-        draw_test_frame(win, f == 0);
-        usleep(50000);
+    for (int f = 0; f < 16; ++f) {
+        if (!draw_test_frame(win, f == 0)) break;
+        usleep(500000);
     }
-    sleep(8);
 
     void *tx_hide = calloc(1, 4096);
     tx_ctor(tx_hide);
