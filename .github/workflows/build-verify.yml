@@ -1,0 +1,27 @@
+name: Build Stage 4B UE4 Verifier
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'ue4_verify.cpp'
+      - '.github/workflows/build-verify.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile arm64 ue4_verify with Android NDK
+        run: |
+          CXX="${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang++"
+          "$CXX" -O2 -Wall -static-libstdc++ -o ue4_verify ue4_verify.cpp
+          "${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" ue4_verify
+
+      - name: Upload ue4_verify artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage4b-ue4-verify
+          path: ue4_verify
