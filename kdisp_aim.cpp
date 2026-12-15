@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -42,14 +43,14 @@ struct StrongPtr {
     ~StrongPtr() {}
 };
 
-// Soft Gyro/Touch Aim tuning profile
 struct AimConfig {
-    float fov_px = 85.0f;         // ADS FOV radius in px
-    float smooth = 0.75f;         // 0.72..0.78 smooth damping
-    float max_step_px = 14.0f;    // Max micro-pull per frame
-    float deadzone_px = 3.0f;     // Stop micro-pull once within 3 px
-    float aim_height_ratio = 0.72f; // Chest/upper-torso bias (low headshot rate)
-    bool enable_touch = true;     // Set false for ESP-only view
+    float fov_px = 95.0f;
+    float smooth = 0.74f;
+    float max_step_px = 14.0f;
+    float deadzone_px = 4.0f;
+    float aim_height_ratio = 0.72f;
+    float touch_sens = 0.85f;
+    bool enable_touch = true;
 };
 
 static volatile sig_atomic_t g_running = 1;
@@ -58,15 +59,13 @@ static int g_touch_fd = -1;
 static int g_touch_max_x = 15999;
 static int g_touch_max_y = 25599;
 static pid_t g_bgmi_pid = -1;
+static bool g_slot_active = false;
+static int32_t g_cur_hw_x = 8000;
+static int32_t g_cur_hw_y = 16600;
+static int32_t g_track_id = 9500;
 
-static void on_sigint(int) {
-    g_running = 0;
-}
-
-static uint64_t clean_ptr(uint64_t p) {
-    return p & 0x00FFFFFFFFFFFFFFULL;
-}
-
+static void on_sigint(int) { g_running = 0; }
+static uint64_t clean_ptr(uint64_t p) { return p & 0x00FFFFFFFFFFFFFFULL; }
 static bool is_valid_ptr(uint64_t p) {
     uint64_t c = clean_ptr(p);
     return (c >= 0x10000000ULL && c <= 0x00007FFFFFFFFFFFULL);
@@ -148,30 +147,29 @@ static bool is_pawn_class(const char *n) {
         return false;
     }
     return (strstr(n, "BP_PlayerPawn") != nullptr ||
+            strstr(n, "STExtraPlayer") != nullptr ||
             strstr(n, "PlayerCharacter") != nullptr ||
             strstr(n, "TrainingAI") != nullptr ||
             strstr(n, "AICharacter") != nullptr ||
             strstr(n, "BotPawn") != nullptr);
 }
-
-static bool w2s_landscape(const float m[16], float x, float y, float z, float &sx, float &sy) {
+static bool w2s_landscape(const float m[16], float x, float y, float z,
+                          float &sx, float &sy, float &depth_cm) {
     float cx = x * m[0] + y * m[4] + z * m[8]  + m[12];
     float cy = x * m[1] + y * m[5] + z * m[9]  + m[13];
     float cw = x * m[3] + y * m[7] + z * m[11] + m[15];
-    if (cw < 0.01f) return false;
+    if (cw < 10.0f) return false;
+    depth_cm = cw;
     float inv = 1.0f / cw;
     sx = 1280.0f + (cx * inv) * 1280.0f;
     sy = 800.0f  - (cy * inv) * 800.0f;
     return (sx >= -400.0f && sx <= 2960.0f && sy >= -400.0f && sy <= 2000.0f);
 }
 
-// --- OpenGL ES 2.0 Shader Renderer (Landscape 2560x1600 inside 2560x2560 surface) ---
 struct GlRenderer {
     GLuint prog = 0;
     GLint loc_pos = -1;
     GLint loc_col = -1;
-    int surf_w = 2560;
-    int surf_h = 2560;
 
     static GLuint compile_shader(GLenum type, const char *src) {
         GLuint sh = glCreateShader(type);
@@ -179,59 +177,45 @@ struct GlRenderer {
         glCompileShader(sh);
         GLint ok = 0;
         glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
-        if (!ok) {
-            glDeleteShader(sh);
-            return 0;
-        }
+        if (!ok) { glDeleteShader(sh); return 0; }
         return sh;
     }
 
     bool init(int w, int h) {
-        surf_w = w;
-        surf_h = h;
         const char *vs =
             "attribute vec2 aPos;\n"
             "uniform vec2 uScale;\n"
             "void main() {\n"
-            "  gl_Position = vec4(aPos.x * uScale.x - 1.0, aPos.y * uScale.y - 1.0, 0.0, 1.0);\n"
+            "  gl_Position = vec4(aPos.x * uScale.x - 1.0, 1.0 - aPos.y * uScale.y, 0.0, 1.0);\n"
             "}\n";
         const char *fs =
             "precision mediump float;\n"
             "uniform vec4 uColor;\n"
-            "void main() {\n"
-            "  gl_FragColor = uColor;\n"
-            "}\n";
+            "void main() { gl_FragColor = uColor; }\n";
         GLuint v = compile_shader(GL_VERTEX_SHADER, vs);
         GLuint f = compile_shader(GL_FRAGMENT_SHADER, fs);
         if (!v || !f) return false;
-
         prog = glCreateProgram();
         glAttachShader(prog, v);
         glAttachShader(prog, f);
         glLinkProgram(prog);
         glDeleteShader(v);
         glDeleteShader(f);
-
         GLint linked = 0;
         glGetProgramiv(prog, GL_LINK_STATUS, &linked);
         if (!linked) return false;
-
         loc_pos = glGetAttribLocation(prog, "aPos");
         loc_col = glGetUniformLocation(prog, "uColor");
         GLint loc_scale = glGetUniformLocation(prog, "uScale");
-
         glUseProgram(prog);
-        // Convert top-down landscape (sx: 0..2560, sy: 0..1600) -> bottom-up surface coords
-        glUniform2f(loc_scale, 2.0f / static_cast<float>(surf_w), -2.0f / static_cast<float>(surf_h));
+        glUniform2f(loc_scale, 2.0f / static_cast<float>(w), 2.0f / static_cast<float>(h));
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_CULL_FACE);
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        glLineWidth(2.5f);
+        glLineWidth(3.5f);
         return true;
-    }
-
-    // sy is top-down (0 = top of screen, 1600 = bottom of screen)
-    float to_gl_y(float sy) const {
-        return static_cast<float>(surf_h) - sy;
     }
 
     void draw_verts(const float *xy, int count, GLenum mode, float r, float g, float b, float a) {
@@ -244,42 +228,28 @@ struct GlRenderer {
         glDisableVertexAttribArray(loc_pos);
     }
 
-    void draw_rect(float x0, float sy0, float x1, float sy1, float r, float g, float b, float a) {
-        float gy0 = to_gl_y(sy0);
-        float gy1 = to_gl_y(sy1);
-        float pts[8] = {
-            x0, gy0,
-            x1, gy0,
-            x1, gy1,
-            x0, gy1
-        };
+    void draw_rect(float x0, float y0, float x1, float y1, float r, float g, float b, float a) {
+        float pts[8] = { x0, y0,  x1, y0,  x1, y1,  x0, y1 };
         draw_verts(pts, 4, GL_LINE_LOOP, r, g, b, a);
     }
 
-    void draw_filled(float x0, float sy0, float x1, float sy1, float r, float g, float b, float a) {
-        float gy0 = to_gl_y(sy0);
-        float gy1 = to_gl_y(sy1);
-        float tri[12] = {
-            x0, gy0,  x1, gy0,  x1, gy1,
-            x0, gy0,  x1, gy1,  x0, gy1
-        };
+    void draw_filled(float x0, float y0, float x1, float y1, float r, float g, float b, float a) {
+        float tri[12] = { x0, y0,  x1, y0,  x1, y1,  x0, y0,  x1, y1,  x0, y1 };
         draw_verts(tri, 6, GL_TRIANGLES, r, g, b, a);
     }
 
-    void draw_circle(float cx, float sy, float radius, float r, float g, float b, float a) {
+    void draw_circle(float cx, float cy, float radius, float r, float g, float b, float a) {
         constexpr int kSegs = 48;
         float pts[kSegs * 2];
-        float gy = to_gl_y(sy);
         for (int i = 0; i < kSegs; ++i) {
             float ang = (2.0f * 3.14159265f * static_cast<float>(i)) / static_cast<float>(kSegs);
             pts[i * 2 + 0] = cx + cosf(ang) * radius;
-            pts[i * 2 + 1] = gy + sinf(ang) * radius;
+            pts[i * 2 + 1] = cy + sinf(ang) * radius;
         }
         draw_verts(pts, kSegs, GL_LINE_LOOP, r, g, b, a);
     }
 };
 
-// --- Touch Input Helper (NVTCapacitiveTouchScreen /dev/input/event6, Slot 9) ---
 static int open_touch_dev() {
     char path[64], name[128];
     for (int i = 0; i < 32; ++i) {
@@ -312,20 +282,27 @@ static void emit_ev(int fd, uint16_t type, uint16_t code, int32_t val) {
     (void)write(fd, &ev, sizeof(ev));
 }
 
-// Injects a small relative delta (dx, dy in landscape px) on Slot 9 when user is touching
-static void apply_soft_aim_delta(float dx_px, float dy_px, const AimConfig &cfg) {
-    if (!cfg.enable_touch || g_touch_fd < 0) return;
+static void release_aim_slot() {
+    if (!g_slot_active || g_touch_fd < 0) return;
+    constexpr int32_t kSlot = 9;
+    emit_ev(g_touch_fd, EV_ABS, ABS_MT_SLOT, kSlot);
+    emit_ev(g_touch_fd, EV_ABS, ABS_MT_TOUCH_MAJOR, 0);
+    emit_ev(g_touch_fd, EV_ABS, ABS_MT_PRESSURE, 0);
+    emit_ev(g_touch_fd, EV_ABS, ABS_MT_TRACKING_ID, -1);
+    emit_ev(g_touch_fd, EV_SYN, SYN_REPORT, 0);
+    g_slot_active = false;
+}
 
+static void apply_soft_aim_delta(float dx_px, float dy_px, const AimConfig &cfg) {
+    if (!cfg.enable_touch || g_touch_fd < 0) { release_aim_slot(); return; }
     uint8_t key_bits[(KEY_MAX + 7) / 8] = {0};
     bool user_touching = false;
     if (ioctl(g_touch_fd, EVIOCGKEY(sizeof(key_bits)), key_bits) >= 0) {
         user_touching = (key_bits[BTN_TOUCH / 8] & (1 << (BTN_TOUCH % 8))) != 0;
     }
-    if (!user_touching) return;
-
+    if (!user_touching) { release_aim_slot(); return; }
     float dist = hypotf(dx_px, dy_px);
-    if (dist < cfg.deadzone_px) return;
-
+    if (dist < cfg.deadzone_px) { release_aim_slot(); return; }
     float damped_x = dx_px * (1.0f - cfg.smooth);
     float damped_y = dy_px * (1.0f - cfg.smooth);
     float mag = hypotf(damped_x, damped_y);
@@ -334,34 +311,38 @@ static void apply_soft_aim_delta(float dx_px, float dy_px, const AimConfig &cfg)
         damped_x *= scale;
         damped_y *= scale;
     }
-
-    // Map landscape screen deltas (2560x1600) to NVTCapacitiveTouchScreen raw axes (15999x25599)
-    int32_t raw_dx = static_cast<int32_t>(lroundf((damped_y / 1600.0f) * static_cast<float>(g_touch_max_y)));
-    int32_t raw_dy = static_cast<int32_t>(lroundf((-damped_x / 2560.0f) * static_cast<float>(g_touch_max_x)));
-
-    int32_t base_x = g_touch_max_x / 2;
-    int32_t base_y = g_touch_max_y / 2;
-    int32_t target_x = base_x + raw_dx;
-    int32_t target_y = base_y + raw_dy;
-
+    int32_t step_hw_x = static_cast<int32_t>(lroundf((damped_y / 1600.0f) * static_cast<float>(g_touch_max_x) * cfg.touch_sens));
+    int32_t step_hw_y = static_cast<int32_t>(lroundf((damped_x / 2560.0f) * static_cast<float>(g_touch_max_y) * cfg.touch_sens));
+    int32_t anchor_x = g_touch_max_x / 2;
+    int32_t anchor_y = static_cast<int32_t>(g_touch_max_y * 0.65f);
     constexpr int32_t kSlot = 9;
+    if (!g_slot_active) {
+        g_cur_hw_x = anchor_x;
+        g_cur_hw_y = anchor_y;
+        ++g_track_id;
+        if (g_track_id > 60000) g_track_id = 9500;
+        emit_ev(g_touch_fd, EV_ABS, ABS_MT_SLOT, kSlot);
+        emit_ev(g_touch_fd, EV_ABS, ABS_MT_TRACKING_ID, g_track_id);
+        emit_ev(g_touch_fd, EV_ABS, ABS_MT_POSITION_X, g_cur_hw_x);
+        emit_ev(g_touch_fd, EV_ABS, ABS_MT_POSITION_Y, g_cur_hw_y);
+        emit_ev(g_touch_fd, EV_ABS, ABS_MT_TOUCH_MAJOR, 5);
+        emit_ev(g_touch_fd, EV_ABS, ABS_MT_PRESSURE, 1);
+        emit_ev(g_touch_fd, EV_SYN, SYN_REPORT, 0);
+        g_slot_active = true;
+    }
+    g_cur_hw_x += step_hw_x;
+    g_cur_hw_y += step_hw_y;
+    if (abs(g_cur_hw_x - anchor_x) > 3500 || abs(g_cur_hw_y - anchor_y) > 4500) {
+        release_aim_slot();
+        return;
+    }
     emit_ev(g_touch_fd, EV_ABS, ABS_MT_SLOT, kSlot);
-    emit_ev(g_touch_fd, EV_ABS, ABS_MT_TRACKING_ID, 9501);
-    emit_ev(g_touch_fd, EV_ABS, ABS_MT_POSITION_X, target_x);
-    emit_ev(g_touch_fd, EV_ABS, ABS_MT_POSITION_Y, target_y);
+    emit_ev(g_touch_fd, EV_ABS, ABS_MT_POSITION_X, g_cur_hw_x);
+    emit_ev(g_touch_fd, EV_ABS, ABS_MT_POSITION_Y, g_cur_hw_y);
     emit_ev(g_touch_fd, EV_ABS, ABS_MT_TOUCH_MAJOR, 5);
     emit_ev(g_touch_fd, EV_ABS, ABS_MT_PRESSURE, 1);
     emit_ev(g_touch_fd, EV_SYN, SYN_REPORT, 0);
-
-    usleep(4000);
-    emit_ev(g_touch_fd, EV_ABS, ABS_MT_SLOT, kSlot);
-    emit_ev(g_touch_fd, EV_ABS, ABS_MT_TOUCH_MAJOR, 0);
-    emit_ev(g_touch_fd, EV_ABS, ABS_MT_PRESSURE, 0);
-    emit_ev(g_touch_fd, EV_ABS, ABS_MT_TRACKING_ID, -1);
-    emit_ev(g_touch_fd, EV_SYN, SYN_REPORT, 0);
 }
-
-// --- SurfaceFlinger Overlay Setup ---
 template <typename T>
 static bool load_sym(void *lib, const char *sym, T &out) {
     out = reinterpret_cast<T>(dlsym(lib, sym));
@@ -370,14 +351,12 @@ static bool load_sym(void *lib, const char *sym, T &out) {
 
 static ANativeWindow *extract_native_window(void *surface_obj) {
     if (!surface_obj) return nullptr;
-    constexpr uint32_t kWinMagic = 0x5f776e64; // '_wnd'
+    constexpr uint32_t kWinMagic = 0x5f776e64;
     auto *base = reinterpret_cast<uint8_t *>(surface_obj);
     for (size_t off = 0; off <= 256; off += 4) {
         uint32_t magic = 0;
         memcpy(&magic, base + off, sizeof(magic));
-        if (magic == kWinMagic) {
-            return reinterpret_cast<ANativeWindow *>(base + off);
-        }
+        if (magic == kWinMagic) return reinterpret_cast<ANativeWindow *>(base + off);
     }
     return nullptr;
 }
@@ -385,62 +364,35 @@ static ANativeWindow *extract_native_window(void *surface_obj) {
 int main(int argc, char **argv) {
     signal(SIGINT, on_sigint);
     signal(SIGTERM, on_sigint);
-
     AimConfig cfg{};
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--no-touch") == 0) cfg.enable_touch = false;
     }
-
     g_bgmi_pid = find_pid("com.pubg.imobile");
-    if (g_bgmi_pid <= 0) {
-        printf("FAIL: com.pubg.imobile is not running\n");
-        return 1;
-    }
-
+    if (g_bgmi_pid <= 0) { printf("FAIL: com.pubg.imobile is not running\n"); return 1; }
     g_drv_fd = open("/dev/kdisp_sync", O_RDWR);
-    if (g_drv_fd < 0) {
-        printf("FAIL: open /dev/kdisp_sync failed (%s) - insmod kdisp_sync.ko first\n", strerror(errno));
-        return 1;
-    }
-
+    if (g_drv_fd < 0) { printf("FAIL: open /dev/kdisp_sync failed (%s)\n", strerror(errno)); return 1; }
     kdisp_mod_req mreq{};
     mreq.pid = g_bgmi_pid;
     strncpy(mreq.name, "libUE4.so", sizeof(mreq.name) - 1);
-    if (ioctl(g_drv_fd, KDISP_IOC_MOD_BASE, &mreq) != 0) {
-        printf("FAIL: libUE4.so base lookup failed\n");
-        close(g_drv_fd);
-        return 1;
-    }
+    if (ioctl(g_drv_fd, KDISP_IOC_MOD_BASE, &mreq) != 0) { printf("FAIL: libUE4.so base lookup failed\n"); close(g_drv_fd); return 1; }
     uint64_t ue4_base = mreq.base;
-    printf("Connected: PID=%d libUE4=0x%llX touch=%s\n",
-           g_bgmi_pid, static_cast<unsigned long long>(ue4_base),
-           cfg.enable_touch ? "ON" : "OFF");
-
+    printf("Connected: PID=%d libUE4=0x%llX touch=%s\n", g_bgmi_pid, static_cast<unsigned long long>(ue4_base), cfg.enable_touch ? "ON" : "OFF");
     if (cfg.enable_touch) {
         g_touch_fd = open_touch_dev();
-        if (g_touch_fd < 0) {
-            printf("WARN: NVTCapacitiveTouchScreen not opened; continuing ESP-only\n");
-            cfg.enable_touch = false;
-        }
+        if (g_touch_fd < 0) { printf("WARN: NVTCapacitiveTouchScreen not opened; ESP-only\n"); cfg.enable_touch = false; }
     }
-
     void *libbinder = dlopen("/system/lib64/libbinder.so", RTLD_NOW);
     void *libutils  = dlopen("/system/lib64/libutils.so", RTLD_NOW);
     void *libgui    = dlopen("/system/lib64/libgui.so", RTLD_NOW);
-    if (!libbinder || !libutils || !libgui) {
-        printf("FAIL: dlopen system libs failed\n");
-        return 1;
-    }
-
+    if (!libbinder || !libutils || !libgui) { printf("FAIL: dlopen system libs failed\n"); return 1; }
     using PsSelfFn = StrongPtr (*)();
     using PsStartPoolFn = void (*)(void *);
     using String8CtorFn = void (*)(void *, const char *);
     using IncStrongFn = void (*)(const void *, const void *);
     using SccCtorFn = void (*)(void *);
     using MetaCtorFn = void (*)(void *);
-    using CreateSurfaceCheckedFn = int32_t (*)(
-        void *, const void *, uint32_t, uint32_t, int32_t,
-        StrongPtr *, int32_t, const StrongPtr *, void *, uint32_t *);
+    using CreateSurfaceCheckedFn = int32_t (*)(void *, const void *, uint32_t, uint32_t, int32_t, StrongPtr *, int32_t, const StrongPtr *, void *, uint32_t *);
     using GetSurfaceFn = StrongPtr (*)(void *);
     using TxCtorFn = void (*)(void *);
     using TxSetLayerFn = void *(*)(void *, const StrongPtr *, int32_t);
@@ -452,26 +404,15 @@ int main(int argc, char **argv) {
     using TxSetTrustedFn = void *(*)(void *, const StrongPtr *, bool);
     using TxShowFn = void *(*)(void *, const StrongPtr *);
     using TxApplyFn = int32_t (*)(void *, bool, bool);
-
-    PsSelfFn ps_self = nullptr;
-    PsStartPoolFn ps_start_pool = nullptr;
-    String8CtorFn str8_ctor = nullptr;
-    IncStrongFn inc_strong = nullptr;
-    SccCtorFn scc_ctor = nullptr;
-    MetaCtorFn meta_ctor = nullptr;
-    CreateSurfaceCheckedFn create_checked = nullptr;
-    GetSurfaceFn get_surface = nullptr;
-    TxCtorFn tx_ctor = nullptr;
-    TxSetLayerFn tx_set_layer = nullptr;
-    TxSetLayerStackFn tx_set_stack = nullptr;
-    TxSetPosFn tx_set_pos = nullptr;
-    TxSetCropFn tx_set_crop = nullptr;
-    TxSetAlphaFn tx_set_alpha = nullptr;
-    TxSetFlagsFn tx_set_flags = nullptr;
-    TxSetTrustedFn tx_set_trusted = nullptr;
-    TxShowFn tx_show = nullptr;
-    TxApplyFn tx_apply = nullptr;
-
+    PsSelfFn ps_self = nullptr; PsStartPoolFn ps_start_pool = nullptr;
+    String8CtorFn str8_ctor = nullptr; IncStrongFn inc_strong = nullptr;
+    SccCtorFn scc_ctor = nullptr; MetaCtorFn meta_ctor = nullptr;
+    CreateSurfaceCheckedFn create_checked = nullptr; GetSurfaceFn get_surface = nullptr;
+    TxCtorFn tx_ctor = nullptr; TxSetLayerFn tx_set_layer = nullptr;
+    TxSetLayerStackFn tx_set_stack = nullptr; TxSetPosFn tx_set_pos = nullptr;
+    TxSetCropFn tx_set_crop = nullptr; TxSetAlphaFn tx_set_alpha = nullptr;
+    TxSetFlagsFn tx_set_flags = nullptr; TxSetTrustedFn tx_set_trusted = nullptr;
+    TxShowFn tx_show = nullptr; TxApplyFn tx_apply = nullptr;
     bool ok = true;
     ok &= load_sym(libbinder, "_ZN7android12ProcessState4selfEv", ps_self);
     ok &= load_sym(libbinder, "_ZN7android12ProcessState15startThreadPoolEv", ps_start_pool);
@@ -479,10 +420,7 @@ int main(int argc, char **argv) {
     ok &= load_sym(libutils,  "_ZNK7android7RefBase9incStrongEPKv", inc_strong);
     ok &= load_sym(libgui,    "_ZN7android21SurfaceComposerClientC1Ev", scc_ctor);
     ok &= load_sym(libgui,    "_ZN7android3gui13LayerMetadataC1Ev", meta_ctor);
-    ok &= load_sym(
-        libgui,
-        "_ZN7android21SurfaceComposerClient20createSurfaceCheckedERKNS_7String8EjjiPNS_2spINS_14SurfaceControlEEEiRKNS4_INS_7IBinderEEENS_3gui13LayerMetadataEPj",
-        create_checked);
+    ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient20createSurfaceCheckedERKNS_7String8EjjiPNS_2spINS_14SurfaceControlEEEiRKNS4_INS_7IBinderEEENS_3gui13LayerMetadataEPj", create_checked);
     ok &= load_sym(libgui, "_ZN7android14SurfaceControl10getSurfaceEv", get_surface);
     ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11TransactionC1Ev", tx_ctor);
     ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11Transaction8setLayerERKNS_2spINS_14SurfaceControlEEEi", tx_set_layer);
@@ -494,35 +432,23 @@ int main(int argc, char **argv) {
     ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11Transaction17setTrustedOverlayERKNS_2spINS_14SurfaceControlEEEb", tx_set_trusted);
     ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11Transaction4showERKNS_2spINS_14SurfaceControlEEE", tx_show);
     ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11Transaction5applyEbb", tx_apply);
-    if (!ok) {
-        printf("FAIL: missing SurfaceFlinger symbols\n");
-        return 1;
-    }
-
+    if (!ok) { printf("FAIL: missing SurfaceFlinger symbols\n"); return 1; }
     StrongPtr ps = ps_self();
     if (ps.ptr) ps_start_pool(ps.ptr);
-
     void *client = calloc(1, 1024);
     scc_ctor(client);
     inc_strong(client, client);
-
     alignas(8) uint8_t name_buf[64] = {0};
     str8_ctor(name_buf, "kdisp_ovl");
-
     alignas(16) uint8_t meta_buf[256] = {0};
     meta_ctor(meta_buf);
-
     constexpr uint32_t kSurfW = 2560;
-    constexpr uint32_t kSurfH = 2560;
+    constexpr uint32_t kSurfH = 1600;
     StrongPtr sc{};
     StrongPtr no_parent{};
-
-    if (create_checked(client, name_buf, kSurfW, kSurfH, WINDOW_FORMAT_RGBA_8888,
-                       &sc, 0, &no_parent, meta_buf, nullptr) != 0 || !sc.ptr) {
-        printf("FAIL: createSurfaceChecked failed\n");
-        return 1;
+    if (create_checked(client, name_buf, kSurfW, kSurfH, WINDOW_FORMAT_RGBA_8888, &sc, 0, &no_parent, meta_buf, nullptr) != 0 || !sc.ptr) {
+        printf("FAIL: createSurfaceChecked failed\n"); return 1;
     }
-
     const int32_t crop[4] = {0, 0, static_cast<int32_t>(kSurfW), static_cast<int32_t>(kSurfH)};
     void *tx = calloc(1, 4096);
     tx_ctor(tx);
@@ -535,166 +461,131 @@ int main(int argc, char **argv) {
     tx_set_flags(tx, &sc, 0, 1);
     tx_show(tx, &sc);
     tx_apply(tx, true, false);
-
     StrongPtr surf = get_surface(sc.ptr);
     ANativeWindow *win = extract_native_window(surf.ptr);
-    if (!win) {
-        printf("FAIL: ANativeWindow not found\n");
-        return 1;
-    }
-
+    if (!win) { printf("FAIL: ANativeWindow not found\n"); return 1; }
     EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     eglInitialize(dpy, nullptr, nullptr);
-    const EGLint cfg_attribs[] = {
-        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
-        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
-        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
-        EGL_NONE
-    };
+    const EGLint cfg_attribs[] = { EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE };
     EGLConfig egl_cfg = nullptr;
     EGLint num_cfg = 0;
     eglChooseConfig(dpy, cfg_attribs, &egl_cfg, 1, &num_cfg);
-
     EGLint fmt = 0;
     eglGetConfigAttrib(dpy, egl_cfg, EGL_NATIVE_VISUAL_ID, &fmt);
     ANativeWindow_setBuffersGeometry(win, kSurfW, kSurfH, fmt);
-
     EGLSurface egl_surf = eglCreateWindowSurface(dpy, egl_cfg, win, nullptr);
     const EGLint ctx_attribs[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
     EGLContext egl_ctx = eglCreateContext(dpy, egl_cfg, EGL_NO_CONTEXT, ctx_attribs);
     eglMakeCurrent(dpy, egl_surf, egl_surf, egl_ctx);
-
     EGLint sw = 0, sh = 0;
     eglQuerySurface(dpy, egl_surf, EGL_WIDTH, &sw);
     eglQuerySurface(dpy, egl_surf, EGL_HEIGHT, &sh);
-
     GlRenderer glr{};
-    if (!glr.init(sw, sh)) {
-        printf("FAIL: GLES2 shader init failed\n");
-        return 1;
-    }
-
-    printf("Overlay + ESP + Soft Touch running (Press Ctrl+C in Termux to stop)...\n");
-
+    if (!glr.init(sw, sh)) { printf("FAIL: GLES2 shader init failed\n"); return 1; }
+    printf("EGL Overlay %dx%d active (Ctrl+C to stop)...\n", sw, sh);
+    fflush(stdout);
     constexpr float kCenterX = 1280.0f;
     constexpr float kCenterY = 800.0f;
-
+    time_t last_log = 0;
     while (g_running) {
-        // Refresh PID if BGMI restarted
         if (kill(g_bgmi_pid, 0) != 0) {
             g_bgmi_pid = find_pid("com.pubg.imobile");
             if (g_bgmi_pid > 0) {
-                kdisp_mod_req m2{};
-                m2.pid = g_bgmi_pid;
+                kdisp_mod_req m2{}; m2.pid = g_bgmi_pid;
                 strncpy(m2.name, "libUE4.so", sizeof(m2.name) - 1);
-                if (ioctl(g_drv_fd, KDISP_IOC_MOD_BASE, &m2) == 0) {
-                    ue4_base = m2.base;
-                }
+                if (ioctl(g_drv_fd, KDISP_IOC_MOD_BASE, &m2) == 0) ue4_base = m2.base;
             }
         }
-
         glViewport(0, 0, sw, sh);
         glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
         glClear(GL_COLOR_BUFFER_BIT);
-
-        // Center crosshair + ADS FOV circle
-        glr.draw_circle(kCenterX, kCenterY, cfg.fov_px, 0.0f, 1.0f, 0.55f, 0.65f);
-        glr.draw_filled(kCenterX - 18.0f, kCenterY - 1.5f, kCenterX + 18.0f, kCenterY + 1.5f, 1.0f, 1.0f, 1.0f, 0.85f);
-        glr.draw_filled(kCenterX - 1.5f, kCenterY - 18.0f, kCenterX + 1.5f, kCenterY + 18.0f, 1.0f, 1.0f, 1.0f, 0.85f);
-
-        float best_dx = 0.0f, best_dy = 0.0f;
-        float best_fov_dist = cfg.fov_px;
+        glr.draw_circle(kCenterX, kCenterY, cfg.fov_px, 0.0f, 1.0f, 0.55f, 0.85f);
+        glr.draw_filled(kCenterX - 20.0f, kCenterY - 2.0f, kCenterX + 20.0f, kCenterY + 2.0f, 1.0f, 1.0f, 1.0f, 0.95f);
+        glr.draw_filled(kCenterX - 2.0f, kCenterY - 20.0f, kCenterX + 2.0f, kCenterY + 20.0f, 1.0f, 1.0f, 1.0f, 0.95f);
+        float best_dx = 0.0f, best_dy = 0.0f, best_fov_dist = cfg.fov_px;
         bool has_target = false;
-
+        int32_t actor_count = 0, pawns_seen = 0, boxes_drawn = 0;
         if (g_bgmi_pid > 0 && ue4_base != 0) {
             uint64_t gn_p1 = read_val<uint64_t>(ue4_base + 0xEDDC120ULL);
             uint64_t gnames = is_valid_ptr(gn_p1) ? read_val<uint64_t>(gn_p1 + 0x110ULL) : 0;
-
             uint64_t gw_p1 = read_val<uint64_t>(ue4_base + 0xF386000ULL);
             uint64_t uworld = is_valid_ptr(gw_p1) ? read_val<uint64_t>(gw_p1 - 0x20ULL) : 0;
             uint64_t level = is_valid_ptr(uworld) ? read_val<uint64_t>(uworld + 0x30ULL) : 0;
-
             uint64_t vm_p1 = read_val<uint64_t>(ue4_base + 0xF35CE70ULL);
             uint64_t vbase = is_valid_ptr(vm_p1) ? read_val<uint64_t>(vm_p1 + 0xC0ULL) : 0;
             float vmat[16] = {0};
             bool has_vmat = is_valid_ptr(vbase) && read_mem(vbase + 0x9D0ULL, vmat, sizeof(vmat));
-
             uint64_t actors = is_valid_ptr(level) ? read_val<uint64_t>(level + 0xA0ULL) : 0;
-            int32_t count = is_valid_ptr(level) ? read_val<int32_t>(level + 0xA8ULL) : 0;
-
-            if (is_valid_ptr(gnames) && is_valid_ptr(actors) && has_vmat && count > 0 && count <= 15000) {
-                for (int i = 0; i < count; ++i) {
+            actor_count = is_valid_ptr(level) ? read_val<int32_t>(level + 0xA8ULL) : 0;
+            if (is_valid_ptr(gnames) && is_valid_ptr(actors) && has_vmat && actor_count > 0 && actor_count <= 15000) {
+                for (int i = 0; i < actor_count; ++i) {
                     uint64_t act = read_val<uint64_t>(actors + static_cast<uint64_t>(i) * 8ULL);
                     if (!is_valid_ptr(act)) continue;
-
                     char cname[96];
                     if (!read_fname(gnames, read_val<uint32_t>(act + 0x18ULL), cname, sizeof(cname))) continue;
                     if (!is_pawn_class(cname)) continue;
-
+                    ++pawns_seen;
                     uint64_t root = read_val<uint64_t>(act + 0x150ULL);
                     if (!is_valid_ptr(root)) continue;
-
                     float pos[3] = {0};
                     if (!read_mem(root + 0x128ULL, pos, sizeof(pos))) continue;
-
                     float hp = read_val<float>(act + 0xE70ULL);
                     if (hp <= 0.0f || hp > 250.0f) continue;
-
-                    float foot_x = 0.0f, foot_y = 0.0f;
-                    float head_x = 0.0f, head_y = 0.0f;
-                    if (!w2s_landscape(vmat, pos[0], pos[1], pos[2] - 88.0f, foot_x, foot_y)) continue;
-                    if (!w2s_landscape(vmat, pos[0], pos[1], pos[2] + 92.0f, head_x, head_y)) continue;
-
+                    float foot_x = 0.0f, foot_y = 0.0f, foot_depth = 0.0f;
+                    float head_x = 0.0f, head_y = 0.0f, head_depth = 0.0f;
+                    if (!w2s_landscape(vmat, pos[0], pos[1], pos[2] - 88.0f, foot_x, foot_y, foot_depth)) continue;
+                    if (!w2s_landscape(vmat, pos[0], pos[1], pos[2] + 92.0f, head_x, head_y, head_depth)) continue;
                     float box_h = fabsf(foot_y - head_y);
-                    if (box_h < 16.0f || box_h > 1400.0f) continue;
+                    if (box_h < 14.0f || box_h > 1400.0f) continue;
                     float box_w = box_h * 0.48f;
                     float top_y = (head_y < foot_y) ? head_y : foot_y;
                     float bot_y = (head_y > foot_y) ? head_y : foot_y;
                     float left_x = head_x - box_w * 0.5f;
                     float right_x = head_x + box_w * 0.5f;
-
-                    // Draw bounding box + health bar
-                    glr.draw_rect(left_x, top_y, right_x, bot_y, 1.0f, 0.25f, 0.25f, 0.90f);
+                    if (foot_depth < 380.0f) {
+                        glr.draw_rect(left_x, top_y, right_x, bot_y, 0.0f, 1.0f, 1.0f, 0.65f);
+                        ++boxes_drawn;
+                        continue;
+                    }
+                    glr.draw_rect(left_x, top_y, right_x, bot_y, 1.0f, 0.2f, 0.2f, 0.95f);
                     float ratio = (hp > 100.0f) ? 1.0f : (hp / 100.0f);
                     float bar_h = (bot_y - top_y) * ratio;
-                    glr.draw_filled(left_x - 8.0f, top_y, left_x - 4.0f, bot_y, 0.0f, 0.0f, 0.0f, 0.55f);
-                    glr.draw_filled(left_x - 8.0f, bot_y - bar_h, left_x - 4.0f, bot_y, 0.1f, 1.0f, 0.3f, 0.90f);
-
-                    // Pick closest pawn inside FOV to chest/upper-torso anchor
+                    glr.draw_filled(left_x - 10.0f, top_y, left_x - 4.0f, bot_y, 0.0f, 0.0f, 0.0f, 0.6f);
+                    glr.draw_filled(left_x - 10.0f, bot_y - bar_h, left_x - 4.0f, bot_y, 0.1f, 1.0f, 0.3f, 0.95f);
+                    ++boxes_drawn;
                     float aim_x = head_x;
                     float aim_y = top_y + (bot_y - top_y) * (1.0f - cfg.aim_height_ratio);
                     float dx = aim_x - kCenterX;
                     float dy = aim_y - kCenterY;
                     float d_fov = hypotf(dx, dy);
-                    if (d_fov <= best_fov_dist) {
-                        best_fov_dist = d_fov;
-                        best_dx = dx;
-                        best_dy = dy;
-                        has_target = true;
-                    }
+                    if (d_fov <= best_fov_dist) { best_fov_dist = d_fov; best_dx = dx; best_dy = dy; has_target = true; }
                 }
             }
         }
-
         if (has_target) {
             apply_soft_aim_delta(best_dx, best_dy, cfg);
+        } else {
+            release_aim_slot();
         }
-
+        time_t now = time(nullptr);
+        if (now - last_log >= 2) {
+            printf("[LIVE] actors=%d pawns=%d boxes=%d target=%s\n",
+                   actor_count, pawns_seen, boxes_drawn, has_target ? "LOCK" : "NONE");
+            fflush(stdout);
+            last_log = now;
+        }
         eglSwapBuffers(dpy, egl_surf);
-        usleep(16600); // ~60 FPS render pace
+        usleep(16600);
     }
-
-    // Hide overlay cleanly on exit
+    release_aim_slot();
     void *tx_hide = calloc(1, 4096);
     tx_ctor(tx_hide);
     tx_set_flags(tx_hide, &sc, 1, 1);
     tx_apply(tx_hide, true, false);
-
     eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     eglDestroySurface(dpy, egl_surf);
     eglDestroyContext(dpy, egl_ctx);
     eglTerminate(dpy);
-
     if (g_touch_fd >= 0) close(g_touch_fd);
     if (g_drv_fd >= 0) close(g_drv_fd);
     printf("Exited cleanly and hid overlay.\n");
