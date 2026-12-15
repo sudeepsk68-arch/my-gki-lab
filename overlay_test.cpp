@@ -20,4 +20,3 @@ static ANativeWindow *extract_native_window(void *surface_obj) {
     printf("\n");
     return nullptr;
 }
-
