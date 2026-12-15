@@ -1,0 +1,27 @@
+name: Build Stage 4A BGMI Probe
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'bgmi_probe.cpp'
+      - '.github/workflows/build-probe.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile arm64 bgmi_probe with Android NDK
+        run: |
+          CXX="${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang++"
+          "$CXX" -O2 -Wall -static-libstdc++ -o bgmi_probe bgmi_probe.cpp
+          "${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" bgmi_probe
+
+      - name: Upload bgmi_probe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage4a-bgmi-probe
+          path: bgmi_probe
