@@ -1,10 +1,11 @@
-name: Build Stage 2 Test Module
+name: Build Stage 2 Driver and Test Client
 
 on:
   workflow_dispatch:
   push:
     paths:
-      - 'hello.c'
+      - 'kdisp_sync.c'
+      - 'drv_test.cpp'
       - 'Makefile'
       - '.github/workflows/build-ko.yml'
 
@@ -15,7 +16,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Compile hello.ko with Android 12 5.10 DDK
+      - name: Compile kdisp_sync.ko with Android 12 5.10 DDK
         run: |
           docker run --rm \
             -v "${{ github.workspace }}:/src" \
@@ -23,14 +24,20 @@ jobs:
             ghcr.io/ylarod/ddk-min:android12-5.10 \
             bash -lc '
               KDIR="${KDIR:-$(ls -d /opt/ddk/kdir/* 2>/dev/null | head -n 1)}"
-              echo "Using KDIR=$KDIR"
               make -C "$KDIR" M=/src ARCH=arm64 LLVM=1 modules
-              llvm-strip --strip-debug /src/hello.ko || true
-              strings /src/hello.ko | grep -E "vermagic=|license=" || true
+              llvm-strip --strip-debug /src/kdisp_sync.ko || true
             '
 
-      - name: Upload hello.ko artifact
+      - name: Compile arm64 drv_test with Android NDK
+        run: |
+          CXX="${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang++"
+          "$CXX" -O2 -Wall -static-libstdc++ -o drv_test drv_test.cpp
+          "${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" drv_test
+
+      - name: Upload driver and test client
         uses: actions/upload-artifact@v4
         with:
-          name: hello-ko-android12-5.10
-          path: hello.ko
+          name: stage2-driver-and-test
+          path: |
+            kdisp_sync.ko
+            drv_test
