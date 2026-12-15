@@ -17,7 +17,7 @@ jobs:
       - name: Compile arm64 overlay_test with Android NDK
         run: |
           CXX="${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang++"
-          "$CXX" -O2 -Wall -static-libstdc++ -o overlay_test overlay_test.cpp -landroid -ldl
+          "$CXX" -O2 -Wall -static-libstdc++ -o overlay_test overlay_test.cpp -lEGL -lGLESv2 -landroid -ldl
           "${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" overlay_test
 
       - name: Upload overlay_test artifact
