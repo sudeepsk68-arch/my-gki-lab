@@ -45,8 +45,7 @@ static bool read_mem(uint64_t addr, void *out, uint32_t size) {
     uint64_t c = clean_ptr(addr);
     if (!is_valid_ptr(c) || size == 0) return false;
     auto *dst = reinterpret_cast<uint8_t *>(out);
-    uint32_t done = 0;
-    while (done < size) {
+    for (uint32_t done = 0; done < size; ) {
         uint32_t chunk = (size - done > 2048) ? 2048 : (size - done);
         kdisp_read_req req{g_bgmi_pid, chunk, c + done, reinterpret_cast<uint64_t>(dst + done)};
         if (ioctl(g_drv_fd, KDISP_IOC_READ_MEM, &req) != 0) return false;
@@ -84,13 +83,32 @@ static bool read_fname(uint64_t gnames_arr, uint32_t id, char *out, size_t max_l
     uint64_t chunk = read_val<uint64_t>(gnames_arr + static_cast<uint64_t>(id / 0x4000) * 8ULL);
     if (!is_valid_ptr(chunk)) return false;
     uint64_t entry = read_val<uint64_t>(chunk + static_cast<uint64_t>(id % 0x4000) * 8ULL);
-    if (!is_valid_ptr(entry)) return false;
-    if (!read_mem(entry + 0x0CULL, out, static_cast<uint32_t>(max_len - 1))) return false;
+    if (!is_valid_ptr(entry) || !read_mem(entry + 0x0CULL, out, static_cast<uint32_t>(max_len - 1))) return false;
     out[max_len - 1] = '\0';
     size_t len = strlen(out);
     if (len < 3) return false;
     for (size_t i = 0; i < len; ++i) if (!isprint(static_cast<unsigned char>(out[i]))) return false;
     return true;
+}
+
+static void read_player_name(uint64_t pawn, char *out, size_t max_len) {
+    uint64_t data = read_val<uint64_t>(pawn + 0x960ULL);
+    int32_t count = read_val<int32_t>(pawn + 0x968ULL);
+    int32_t maxc  = read_val<int32_t>(pawn + 0x96CULL);
+    if (is_valid_ptr(data) && count >= 2 && count <= 32 && maxc >= count && maxc <= 64) {
+        uint16_t raw[33] = {0};
+        if (read_mem(data, raw, static_cast<uint32_t>(count * 2))) {
+            size_t pos = 0;
+            for (int i = 0; i < count && pos + 1 < max_len; ++i) {
+                if (raw[i] == 0) break;
+                out[pos++] = (raw[i] >= 32 && raw[i] <= 126) ? static_cast<char>(raw[i]) : '?';
+            }
+            out[pos] = '\0';
+            if (pos >= 2) return;
+        }
+    }
+    strncpy(out, "PLAYER", max_len - 1);
+    out[max_len - 1] = '\0';
 }
 
 static bool is_pawn_class(const char *n) {
@@ -114,6 +132,42 @@ static bool w2s_landscape(const float m[16], float x, float y, float z,
     sx = 1280.0f + (cx * inv) * 1280.0f;
     sy = 800.0f  - (cy * inv) * 800.0f;
     return (sx >= -400.0f && sx <= 2960.0f && sy >= -400.0f && sy <= 2000.0f);
+}
+
+// Compact 5x7 bitmap glyph table (7 rows of 5-bit masks per char)
+static const uint8_t *get_glyph_5x7(char c) {
+    c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
+    static const uint8_t kSpace[7] = {0,0,0,0,0,0,0};
+    static const uint8_t kDigits[10][7] = {
+        {14,17,19,21,25,17,14},{4,12,4,4,4,4,14},{14,17,1,2,4,8,31},
+        {31,2,4,2,1,17,14},{2,6,10,18,31,2,2},{31,16,30,1,1,17,14},
+        {6,8,16,30,17,17,14},{31,1,2,4,8,8,8},{14,17,17,14,17,17,14},{14,17,17,15,1,2,12}
+    };
+    static const uint8_t kAlpha[26][7] = {
+        {14,17,17,31,17,17,17},{30,17,17,30,17,17,30},{14,17,16,16,16,17,14},
+        {28,18,17,17,17,18,28},{31,16,16,30,16,16,31},{31,16,16,30,16,16,16},
+        {14,17,16,23,17,17,15},{17,17,17,31,17,17,17},{14,4,4,4,4,4,14},
+        {7,2,2,2,2,18,12},{17,18,20,24,20,18,17},{16,16,16,16,16,16,31},
+        {17,27,21,21,17,17,17},{17,25,21,19,17,17,17},{14,17,17,17,17,17,14},
+        {30,17,17,30,16,16,16},{14,17,17,17,21,18,13},{30,17,17,30,20,18,17},
+        {15,16,16,14,1,1,30},{31,4,4,4,4,4,4},{17,17,17,17,17,17,14},
+        {17,17,17,17,17,10,4},{17,17,17,21,21,27,17},{17,17,10,4,10,17,17},
+        {17,17,10,4,4,4,4},{31,1,2,4,8,16,31}
+    };
+    static const uint8_t kColon[7]  = {0,4,4,0,4,4,0};
+    static const uint8_t kDash[7]   = {0,0,0,14,0,0,0};
+    static const uint8_t kLBrack[7] = {14,8,8,8,8,8,14};
+    static const uint8_t kRBrack[7] = {14,2,2,2,2,2,14};
+    static const uint8_t kQMark[7]  = {14,17,1,2,4,0,4};
+
+    if (c >= '0' && c <= '9') return kDigits[c - '0'];
+    if (c >= 'A' && c <= 'Z') return kAlpha[c - 'A'];
+    if (c == ':') return kColon;
+    if (c == '-') return kDash;
+    if (c == '[') return kLBrack;
+    if (c == ']') return kRBrack;
+    if (c == ' ') return kSpace;
+    return kQMark;
 }
 
 struct GlRenderer {
@@ -153,7 +207,7 @@ struct GlRenderer {
         glUniform2f(loc_scale, 2.0f / static_cast<float>(w), 2.0f / static_cast<float>(h));
         glDisable(GL_SCISSOR_TEST); glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE);
         glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        glLineWidth(3.0f);
+        glLineWidth(2.5f);
         return true;
     }
 
@@ -181,6 +235,24 @@ struct GlRenderer {
         float pts[4] = {x0, y0, x1, y1};
         draw_verts(pts, 2, GL_LINES, r, g, b, a);
     }
+
+    void draw_text(float x, float y, float scale, const char *str, float r, float g, float b, float a) {
+        float cx = x;
+        for (size_t idx = 0; str[idx] != '\0'; ++idx) {
+            const uint8_t *rows = get_glyph_5x7(str[idx]);
+            for (int row = 0; row < 7; ++row) {
+                uint8_t bits = rows[row];
+                for (int col = 0; col < 5; ++col) {
+                    if (bits & (1 << (4 - col))) {
+                        float px = cx + col * scale;
+                        float py = y + row * scale;
+                        draw_filled(px, py, px + scale, py + scale, r, g, b, a);
+                    }
+                }
+            }
+            cx += 6.0f * scale;
+        }
+    }
 };
 template <typename T>
 static bool load_sym(void *lib, const char *sym, T &out) {
@@ -199,6 +271,13 @@ static ANativeWindow *extract_native_window(void *surface_obj) {
     return nullptr;
 }
 
+static int32_t read_team_id(uint64_t pawn) {
+    int32_t tid = read_val<int32_t>(pawn + 0x938ULL);
+    if (tid > 0 && tid < 10000) return tid;
+    int32_t alt = read_val<int32_t>(pawn + 0x9A8ULL);
+    return (alt > 0 && alt < 1000) ? alt : 0;
+}
+
 int main() {
     signal(SIGINT, on_sigint);
     signal(SIGTERM, on_sigint);
@@ -215,7 +294,7 @@ int main() {
         printf("FAIL: libUE4.so lookup failed\n"); close(g_drv_fd); return 1;
     }
     uint64_t ue4_base = mreq.base;
-    printf("Safe ESP connected: PID=%d libUE4=0x%llX\n",
+    printf("Full Safe ESP active: PID=%d libUE4=0x%llX\n",
            g_bgmi_pid, static_cast<unsigned long long>(ue4_base));
 
     void *libbinder = dlopen("/system/lib64/libbinder.so", RTLD_NOW);
@@ -315,7 +394,7 @@ int main() {
     GlRenderer glr{};
     if (!glr.init(sw, sh)) { printf("FAIL: GLES2 shader init failed\n"); return 1; }
 
-    printf("Safe ESP 2560x1600 active (Ctrl+C to stop)...\n");
+    printf("Full Safe ESP 2560x1600 running (Ctrl+C to stop)...\n");
     fflush(stdout);
     time_t last_log = 0;
 
@@ -333,9 +412,8 @@ int main() {
         glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
         glClear(GL_COLOR_BUFFER_BIT);
 
-        // Top-center enemy counter bar indicator
         int enemy_count = 0;
-        int32_t actor_count = 0;
+        int visible_count = 0;
 
         if (g_bgmi_pid > 0 && ue4_base != 0) {
             uint64_t gn_p1 = read_val<uint64_t>(ue4_base + 0xEDDC120ULL);
@@ -348,59 +426,129 @@ int main() {
             float vmat[16] = {0};
             bool has_vmat = is_valid_ptr(vbase) && read_mem(vbase + 0x9D0ULL, vmat, sizeof(vmat));
             uint64_t actors = is_valid_ptr(level) ? read_val<uint64_t>(level + 0xA0ULL) : 0;
-            actor_count = is_valid_ptr(level) ? read_val<int32_t>(level + 0xA8ULL) : 0;
+            int32_t actor_count = is_valid_ptr(level) ? read_val<int32_t>(level + 0xA8ULL) : 0;
 
-            if (is_valid_ptr(gnames) && is_valid_ptr(actors) && has_vmat && actor_count > 0 && actor_count <= 15000) {
+            uint64_t local_pawn = 0;
+            float cam_loc[3] = {0};
+            bool has_cam = false;
+
+            if (is_valid_ptr(gnames) && is_valid_ptr(actors) && actor_count > 0 && actor_count <= 15000) {
                 for (int i = 0; i < actor_count; ++i) {
-                    uint64_t act = read_val<uint64_t>(actors + static_cast<uint64_t>(i) * 8ULL);
+                    uint64_t act = clean_ptr(read_val<uint64_t>(actors + static_cast<uint64_t>(i) * 8ULL));
                     if (!is_valid_ptr(act)) continue;
                     char cname[96];
                     if (!read_fname(gnames, read_val<uint32_t>(act + 0x18ULL), cname, sizeof(cname))) continue;
-                    if (!is_pawn_class(cname)) continue;
+                    if (strstr(cname, "PlayerController")) {
+                        local_pawn = clean_ptr(read_val<uint64_t>(act + 0x4B8ULL));
+                        uint64_t cam_mgr = read_val<uint64_t>(act + 0x548ULL);
+                        if (is_valid_ptr(cam_mgr)) {
+                            has_cam = read_mem(cam_mgr + 0x530ULL, cam_loc, sizeof(cam_loc));
+                        }
+                        break;
+                    }
+                }
 
-                    uint64_t root = read_val<uint64_t>(act + 0x150ULL);
-                    if (!is_valid_ptr(root)) continue;
-                    float pos[3] = {0};
-                    if (!read_mem(root + 0x128ULL, pos, sizeof(pos))) continue;
-                    float hp = read_val<float>(act + 0xE70ULL);
-                    if (hp <= 0.0f || hp > 250.0f) continue;
+                int32_t local_team = is_valid_ptr(local_pawn) ? read_team_id(local_pawn) : 0;
 
-                    float foot_x = 0.0f, foot_y = 0.0f, foot_depth = 0.0f;
-                    float head_x = 0.0f, head_y = 0.0f, head_depth = 0.0f;
-                    if (!w2s_landscape(vmat, pos[0], pos[1], pos[2] - 88.0f, foot_x, foot_y, foot_depth)) continue;
-                    if (!w2s_landscape(vmat, pos[0], pos[1], pos[2] + 92.0f, head_x, head_y, head_depth)) continue;
-                    if (foot_depth < 380.0f) continue;
+                if (has_vmat) {
+                    for (int i = 0; i < actor_count; ++i) {
+                        uint64_t act = clean_ptr(read_val<uint64_t>(actors + static_cast<uint64_t>(i) * 8ULL));
+                        if (!is_valid_ptr(act) || act == local_pawn) continue;
 
-                    float box_h = fabsf(foot_y - head_y);
-                    if (box_h < 6.0f || box_h > 1400.0f) continue;
-                    float box_w = box_h * 0.48f;
-                    float top_y = (head_y < foot_y) ? head_y : foot_y;
-                    float bot_y = (head_y > foot_y) ? head_y : foot_y;
-                    float left_x = head_x - box_w * 0.5f, right_x = head_x + box_w * 0.5f;
+                        char cname[96];
+                        if (!read_fname(gnames, read_val<uint32_t>(act + 0x18ULL), cname, sizeof(cname))) continue;
+                        if (!is_pawn_class(cname)) continue;
 
-                    // Snapline from top-center + bounding box + health bar
-                    glr.draw_line(1280.0f, 36.0f, head_x, top_y, 1.0f, 0.85f, 0.2f, 0.70f);
-                    glr.draw_rect(left_x, top_y, right_x, bot_y, 1.0f, 0.2f, 0.2f, 0.95f);
-                    float ratio = (hp > 100.0f) ? 1.0f : (hp / 100.0f);
-                    float bar_h = (bot_y - top_y) * ratio;
-                    glr.draw_filled(left_x - 10.0f, top_y, left_x - 4.0f, bot_y, 0.0f, 0.0f, 0.0f, 0.6f);
-                    glr.draw_filled(left_x - 10.0f, bot_y - bar_h, left_x - 4.0f, bot_y, 0.1f, 1.0f, 0.3f, 0.95f);
-                    ++enemy_count;
+                        uint64_t mesh = read_val<uint64_t>(act + 0x510ULL);
+                        if (!is_valid_ptr(mesh)) continue;
+
+                        float hp = read_val<float>(act + 0xE70ULL);
+                        if (hp <= 0.0f || hp > 250.0f) continue;
+
+                        int32_t team_id = read_team_id(act);
+                        if (local_team > 0 && team_id == local_team) continue;
+
+                        uint64_t root = read_val<uint64_t>(act + 0x150ULL);
+                        if (!is_valid_ptr(root)) continue;
+                        float pos[3] = {0};
+                        if (!read_mem(root + 0x128ULL, pos, sizeof(pos))) continue;
+
+                        float foot_x = 0.0f, foot_y = 0.0f, foot_depth = 0.0f;
+                        float head_x = 0.0f, head_y = 0.0f, head_depth = 0.0f;
+                        if (!w2s_landscape(vmat, pos[0], pos[1], pos[2] - 88.0f, foot_x, foot_y, foot_depth)) continue;
+                        if (!w2s_landscape(vmat, pos[0], pos[1], pos[2] + 92.0f, head_x, head_y, head_depth)) continue;
+                        if (foot_depth < 250.0f) continue;
+
+                        // Visibility check via Mesh +0x484 (LastSubmitTime) vs +0x48C (LastRenderTimeOnScreen)
+                        float last_submit = read_val<float>(mesh + 0x484ULL);
+                        float last_render = read_val<float>(mesh + 0x48CULL);
+                        bool is_vis = (last_render > 0.0f) && (fabsf(last_submit - last_render) < 0.06f);
+
+                        float dist_m = foot_depth / 100.0f;
+                        if (has_cam) {
+                            float dx = pos[0] - cam_loc[0];
+                            float dy = pos[1] - cam_loc[1];
+                            float dz = pos[2] - cam_loc[2];
+                            dist_m = sqrtf(dx * dx + dy * dy + dz * dz) / 100.0f;
+                        }
+
+                        float box_h = fabsf(foot_y - head_y);
+                        if (box_h < 6.0f || box_h > 1400.0f) continue;
+                        float box_w = box_h * 0.48f;
+                        float top_y = (head_y < foot_y) ? head_y : foot_y;
+                        float bot_y = (head_y > foot_y) ? head_y : foot_y;
+                        float left_x = head_x - box_w * 0.5f, right_x = head_x + box_w * 0.5f;
+
+                        // Green when visible in line of sight, Red when occluded behind cover
+                        float cr = is_vis ? 0.15f : 1.0f;
+                        float cg = is_vis ? 1.0f  : 0.22f;
+                        float cb = is_vis ? 0.35f : 0.22f;
+
+                        glr.draw_line(1280.0f, 48.0f, head_x, top_y, cr, cg, cb, 0.65f);
+                        glr.draw_rect(left_x, top_y, right_x, bot_y, cr, cg, cb, 0.95f);
+
+                        // Vertical health bar on left edge
+                        float ratio = (hp > 100.0f) ? 1.0f : (hp / 100.0f);
+                        float bar_h = (bot_y - top_y) * ratio;
+                        glr.draw_filled(left_x - 9.0f, top_y, left_x - 3.0f, bot_y, 0.0f, 0.0f, 0.0f, 0.65f);
+                        glr.draw_filled(left_x - 9.0f, bot_y - bar_h, left_x - 3.0f, bot_y, 0.1f, 1.0f, 0.3f, 0.95f);
+
+                        // Team number + player name label above box
+                        char pname[36] = {0};
+                        read_player_name(act, pname, sizeof(pname));
+                        char header_txt[52] = {0};
+                        if (team_id > 0) snprintf(header_txt, sizeof(header_txt), "[%d] %s", team_id, pname);
+                        else snprintf(header_txt, sizeof(header_txt), "%s", pname);
+
+                        float h_w = static_cast<float>(strlen(header_txt)) * 12.0f;
+                        float hx = head_x - h_w * 0.5f;
+                        glr.draw_filled(hx - 4.0f, top_y - 22.0f, hx + h_w + 4.0f, top_y - 4.0f, 0.05f, 0.05f, 0.08f, 0.72f);
+                        glr.draw_text(hx, top_y - 19.0f, 2.0f, header_txt, 1.0f, 1.0f, 1.0f, 0.98f);
+
+                        // Distance tag below box
+                        char dist_txt[20] = {0};
+                        snprintf(dist_txt, sizeof(dist_txt), "%dM", static_cast<int>(dist_m + 0.5f));
+                        float d_w = static_cast<float>(strlen(dist_txt)) * 12.0f;
+                        glr.draw_text(head_x - d_w * 0.5f, bot_y + 5.0f, 2.0f, dist_txt, 1.0f, 0.9f, 0.25f, 0.98f);
+
+                        ++enemy_count;
+                        if (is_vis) ++visible_count;
+                    }
                 }
             }
         }
 
-        // Top-center enemy count badge (1 tick per detected target up to 20)
-        int shown_ticks = (enemy_count > 20) ? 20 : enemy_count;
-        glr.draw_filled(1160.0f, 12.0f, 1400.0f, 34.0f, 0.08f, 0.08f, 0.12f, 0.75f);
-        for (int t = 0; t < shown_ticks; ++t) {
-            float tx = 1170.0f + static_cast<float>(t) * 11.0f;
-            glr.draw_filled(tx, 16.0f, tx + 7.0f, 30.0f, 1.0f, 0.25f, 0.25f, 0.95f);
-        }
+        // Top-center enemy counter banner
+        char banner[40] = {0};
+        snprintf(banner, sizeof(banner), "ENEMIES: %d  VIS: %d", enemy_count, visible_count);
+        float bw = static_cast<float>(strlen(banner)) * 15.0f;
+        float bx = 1280.0f - bw * 0.5f;
+        glr.draw_filled(bx - 14.0f, 12.0f, bx + bw + 14.0f, 42.0f, 0.06f, 0.07f, 0.10f, 0.80f);
+        glr.draw_text(bx, 18.0f, 2.5f, banner, 1.0f, 0.30f, 0.30f, 0.98f);
 
         time_t now = time(nullptr);
         if (now - last_log >= 2) {
-            printf("[SAFE ESP] actors=%d targets=%d\n", actor_count, enemy_count);
+            printf("[SAFE ESP] enemies=%d visible=%d\n", enemy_count, visible_count);
             fflush(stdout);
             last_log = now;
         }
@@ -413,6 +561,6 @@ int main() {
     eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     eglDestroySurface(dpy, egl_surf); eglDestroyContext(dpy, egl_ctx); eglTerminate(dpy);
     if (g_drv_fd >= 0) close(g_drv_fd);
-    printf("Safe ESP exited cleanly.\n");
+    printf("Full Safe ESP exited cleanly.\n");
     return 0;
 }
