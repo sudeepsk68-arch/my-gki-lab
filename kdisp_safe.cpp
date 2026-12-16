@@ -2,6 +2,7 @@
 #include <GLES2/gl2.h>
 #include <android/native_window.h>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -13,12 +14,11 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/ioctl.h>
-#include <sys/prctl.h>
 #include <unistd.h>
 
 struct kdisp_read_req { int32_t pid; uint32_t size; uint64_t addr; uint64_t buf; };
-struct kdisp_mod_req { int32_t pid; uint32_t reserved; uint64_t base; char name[64]; };
-#define KDISP_IOC_MAGIC 'K'
+struct kdisp_mod_req  { int32_t pid; uint32_t reserved; uint64_t base; char name[64]; };
+#define KDISP_IOC_MAGIC    'K'
 #define KDISP_IOC_READ_MEM _IOWR(KDISP_IOC_MAGIC, 1, struct kdisp_read_req)
 #define KDISP_IOC_MOD_BASE _IOWR(KDISP_IOC_MAGIC, 2, struct kdisp_mod_req)
 
@@ -29,6 +29,19 @@ struct StrongPtr {
     ~StrongPtr() {}
 };
 
+// --- Caches to eliminate redundant per-frame ioctls ---
+enum FNameTag : uint8_t {
+    FN_UNKNOWN = 0,
+    FN_IGNORE  = 1,
+    FN_PAWN    = 2,
+    FN_PC      = 3
+};
+
+struct FNameCacheEntry {
+    uint32_t id;
+    uint8_t tag;
+};
+
 struct ActorMetaCache {
     uint64_t pawn;
     int32_t team_id;
@@ -36,10 +49,13 @@ struct ActorMetaCache {
     time_t updated_at;
 };
 
-static constexpr int kMaxCache = 128;
-static ActorMetaCache g_cache[kMaxCache] = {};
+static constexpr int kFNameCacheSize = 2048;
+static constexpr int kActorCacheSize = 128;
+static FNameCacheEntry g_fn_cache[kFNameCacheSize] = {};
+static ActorMetaCache  g_actor_cache[kActorCacheSize] = {};
+
 static volatile sig_atomic_t g_running = 1;
-static int g_drv_fd = -1;
+static int   g_drv_fd   = -1;
 static pid_t g_bgmi_pid = -1;
 
 static void on_sigint(int) { g_running = 0; }
@@ -96,8 +112,40 @@ static bool read_fname(uint64_t gnames_arr, uint32_t id, char *out, size_t max_l
     out[max_len - 1] = '\0';
     size_t len = strlen(out);
     if (len < 3) return false;
-    for (size_t i = 0; i < len; ++i) if (!isprint(static_cast<unsigned char>(out[i]))) return false;
+    for (size_t i = 0; i < len; ++i) {
+        if (!isprint(static_cast<unsigned char>(out[i]))) return false;
+    }
     return true;
+}
+
+static uint8_t classify_actor_id(uint64_t gnames_arr, uint32_t id) {
+    if (id == 0 || id > 2000000) return FN_IGNORE;
+    uint32_t slot = id % kFNameCacheSize;
+    if (g_fn_cache[slot].id == id && g_fn_cache[slot].tag != FN_UNKNOWN) {
+        return g_fn_cache[slot].tag;
+    }
+
+    char n[96];
+    uint8_t tag = FN_IGNORE;
+    if (read_fname(gnames_arr, id, n, sizeof(n))) {
+        if (strstr(n, "PlayerController") != nullptr) {
+            tag = FN_PC;
+        } else if (!strstr(n, "Mgr") && !strstr(n, "Manager") && !strstr(n, "Component") &&
+                   !strstr(n, "Controller") && !strstr(n, "State") && !strstr(n, "Mode") &&
+                   !strstr(n, "HUD") && !strstr(n, "Spawner") && !strstr(n, "Proxy") &&
+                   !strstr(n, "Data") && !strstr(n, "Camera") && !strstr(n, "Anim") &&
+                   !strstr(n, "Bullet")) {
+            if (strstr(n, "BP_PlayerPawn") || strstr(n, "STExtraPlayer") ||
+                strstr(n, "PlayerCharacter") || strstr(n, "TrainingAI") ||
+                strstr(n, "AICharacter") || strstr(n, "BotPawn")) {
+                tag = FN_PAWN;
+            }
+        }
+    }
+
+    g_fn_cache[slot].id = id;
+    g_fn_cache[slot].tag = tag;
+    return tag;
 }
 
 static int32_t read_team_id_raw(uint64_t pawn) {
@@ -128,15 +176,14 @@ static void read_player_name_raw(uint64_t pawn, char *out, size_t max_len) {
 }
 
 static const ActorMetaCache &get_cached_meta(uint64_t pawn, time_t now) {
-    int slot = -1;
-    int oldest_slot = 0;
-    for (int i = 0; i < kMaxCache; ++i) {
-        if (g_cache[i].pawn == pawn) { slot = i; break; }
-        if (g_cache[i].pawn == 0 && slot < 0) slot = i;
-        if (g_cache[i].updated_at < g_cache[oldest_slot].updated_at) oldest_slot = i;
+    int slot = -1, oldest_slot = 0;
+    for (int i = 0; i < kActorCacheSize; ++i) {
+        if (g_actor_cache[i].pawn == pawn) { slot = i; break; }
+        if (g_actor_cache[i].pawn == 0 && slot < 0) slot = i;
+        if (g_actor_cache[i].updated_at < g_actor_cache[oldest_slot].updated_at) oldest_slot = i;
     }
     if (slot < 0) slot = oldest_slot;
-    ActorMetaCache &entry = g_cache[slot];
+    ActorMetaCache &entry = g_actor_cache[slot];
     if (entry.pawn != pawn || (now - entry.updated_at) >= 1) {
         entry.pawn = pawn;
         entry.team_id = read_team_id_raw(pawn);
@@ -144,16 +191,6 @@ static const ActorMetaCache &get_cached_meta(uint64_t pawn, time_t now) {
         entry.updated_at = now;
     }
     return entry;
-}
-
-static bool is_pawn_class(const char *n) {
-    if (strstr(n, "Mgr") || strstr(n, "Manager") || strstr(n, "Component") ||
-        strstr(n, "Controller") || strstr(n, "State") || strstr(n, "Mode") ||
-        strstr(n, "HUD") || strstr(n, "Spawner") || strstr(n, "Proxy") ||
-        strstr(n, "Data") || strstr(n, "Camera") || strstr(n, "Anim") || strstr(n, "Bullet")) return false;
-    return (strstr(n, "BP_PlayerPawn") || strstr(n, "STExtraPlayer") ||
-            strstr(n, "PlayerCharacter") || strstr(n, "TrainingAI") ||
-            strstr(n, "AICharacter") || strstr(n, "BotPawn"));
 }
 
 static bool w2s_landscape(const float m[16], float x, float y, float z,
@@ -241,7 +278,7 @@ struct GlRenderer {
         glUniform2f(loc_scale, 2.0f / static_cast<float>(w), 2.0f / static_cast<float>(h));
         glDisable(GL_SCISSOR_TEST); glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE);
         glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        glLineWidth(2.5f);
+        glLineWidth(2.0f);
         return true;
     }
 
@@ -255,9 +292,16 @@ struct GlRenderer {
         glDisableVertexAttribArray(loc_pos);
     }
 
-    void draw_rect(float x0, float y0, float x1, float y1, float r, float g, float b, float a) {
-        float pts[8] = {x0, y0, x1, y0, x1, y1, x0, y1};
-        draw_verts(pts, 4, GL_LINE_LOOP, r, g, b, a);
+    void draw_corners(float x0, float y0, float x1, float y1, float r, float g, float b, float a) {
+        float cw = (x1 - x0) * 0.26f;
+        float ch = (y1 - y0) * 0.20f;
+        float segs[32] = {
+            x0, y0, x0 + cw, y0,   x0, y0, x0, y0 + ch,
+            x1, y0, x1 - cw, y0,   x1, y0, x1, y0 + ch,
+            x0, y1, x0 + cw, y1,   x0, y1, x0, y1 - ch,
+            x1, y1, x1 - cw, y1,   x1, y1, x1, y1 - ch
+        };
+        draw_verts(segs, 16, GL_LINES, r, g, b, a);
     }
 
     void draw_filled(float x0, float y0, float x1, float y1, float r, float g, float b, float a) {
@@ -288,6 +332,7 @@ struct GlRenderer {
         }
     }
 };
+
 template <typename T>
 static bool load_sym(void *lib, const char *sym, T &out) {
     out = reinterpret_cast<T>(dlsym(lib, sym));
@@ -305,27 +350,27 @@ static ANativeWindow *extract_native_window(void *surface_obj) {
     return nullptr;
 }
 
-int main(int argc, char **argv) {
+int main() {
     signal(SIGINT, on_sigint);
     signal(SIGTERM, on_sigint);
 
-    // Mask process comm and cmdline so ps / proc scans show a neutral kernel thread name
-    prctl(PR_SET_NAME, "kworker/u16:2", 0, 0, 0);
-    if (argc > 0 && argv[0]) {
-        size_t len = strlen(argv[0]);
-        memset(argv[0], 0, len);
-        strncpy(argv[0], "kworker/u16:2", len);
-    }
-
     g_drv_fd = open("/dev/kdisp_sync", O_RDWR);
-    if (g_drv_fd < 0) return 1;
-    // Remove /dev/kdisp_sync from filesystem while keeping open fd alive
-    unlink("/dev/kdisp_sync");
+    if (g_drv_fd < 0) {
+        printf("[ERR] open /dev/kdisp_sync failed: %s (run insmod kdisp_sync.ko first)\n", strerror(errno));
+        fflush(stdout);
+        return 1;
+    }
+    printf("[OK] Connected to /dev/kdisp_sync\n");
+    fflush(stdout);
 
     void *libbinder = dlopen("/system/lib64/libbinder.so", RTLD_NOW);
     void *libutils  = dlopen("/system/lib64/libutils.so", RTLD_NOW);
     void *libgui    = dlopen("/system/lib64/libgui.so", RTLD_NOW);
-    if (!libbinder || !libutils || !libgui) { close(g_drv_fd); return 1; }
+    if (!libbinder || !libutils || !libgui) {
+        printf("[ERR] dlopen libbinder/libutils/libgui failed: %s\n", dlerror());
+        close(g_drv_fd);
+        return 1;
+    }
 
     using PsSelfFn = StrongPtr (*)();
     using PsStartPoolFn = void (*)(void *);
@@ -363,19 +408,23 @@ int main(int argc, char **argv) {
     ok &= load_sym(libutils,  "_ZNK7android7RefBase9incStrongEPKv", inc_strong);
     ok &= load_sym(libgui,    "_ZN7android21SurfaceComposerClientC1Ev", scc_ctor);
     ok &= load_sym(libgui,    "_ZN7android3gui13LayerMetadataC1Ev", meta_ctor);
-    ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient20createSurfaceCheckedERKNS_7String8EjjiPNS_2spINS_14SurfaceControlEEEiRKNS4_INS_7IBinderEEENS_3gui13LayerMetadataEPj", create_checked);
-    ok &= load_sym(libgui, "_ZN7android14SurfaceControl10getSurfaceEv", get_surface);
-    ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11TransactionC1Ev", tx_ctor);
-    ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11Transaction8setLayerERKNS_2spINS_14SurfaceControlEEEi", tx_set_layer);
-    ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11Transaction13setLayerStackERKNS_2spINS_14SurfaceControlEEENS_2ui10LayerStackE", tx_set_stack);
-    ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11Transaction11setPositionERKNS_2spINS_14SurfaceControlEEEff", tx_set_pos);
-    ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11Transaction7setCropERKNS_2spINS_14SurfaceControlEEERKNS_4RectE", tx_set_crop);
-    ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11Transaction8setAlphaERKNS_2spINS_14SurfaceControlEEEf", tx_set_alpha);
-    ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11Transaction8setFlagsERKNS_2spINS_14SurfaceControlEEEjj", tx_set_flags);
-    ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11Transaction17setTrustedOverlayERKNS_2spINS_14SurfaceControlEEEb", tx_set_trusted);
-    ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11Transaction4showERKNS_2spINS_14SurfaceControlEEE", tx_show);
-    ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11Transaction5applyEbb", tx_apply);
-    if (!ok) { close(g_drv_fd); return 1; }
+    ok &= load_sym(libgui,    "_ZN7android21SurfaceComposerClient20createSurfaceCheckedERKNS_7String8EjjiPNS_2spINS_14SurfaceControlEEEiRKNS4_INS_7IBinderEEENS_3gui13LayerMetadataEPj", create_checked);
+    ok &= load_sym(libgui,    "_ZN7android14SurfaceControl10getSurfaceEv", get_surface);
+    ok &= load_sym(libgui,    "_ZN7android21SurfaceComposerClient11TransactionC1Ev", tx_ctor);
+    ok &= load_sym(libgui,    "_ZN7android21SurfaceComposerClient11Transaction8setLayerERKNS_2spINS_14SurfaceControlEEEi", tx_set_layer);
+    ok &= load_sym(libgui,    "_ZN7android21SurfaceComposerClient11Transaction13setLayerStackERKNS_2spINS_14SurfaceControlEEENS_2ui10LayerStackE", tx_set_stack);
+    ok &= load_sym(libgui,    "_ZN7android21SurfaceComposerClient11Transaction11setPositionERKNS_2spINS_14SurfaceControlEEEff", tx_set_pos);
+    ok &= load_sym(libgui,    "_ZN7android21SurfaceComposerClient11Transaction7setCropERKNS_2spINS_14SurfaceControlEEERKNS_4RectE", tx_set_crop);
+    ok &= load_sym(libgui,    "_ZN7android21SurfaceComposerClient11Transaction8setAlphaERKNS_2spINS_14SurfaceControlEEEf", tx_set_alpha);
+    ok &= load_sym(libgui,    "_ZN7android21SurfaceComposerClient11Transaction8setFlagsERKNS_2spINS_14SurfaceControlEEEjj", tx_set_flags);
+    ok &= load_sym(libgui,    "_ZN7android21SurfaceComposerClient11Transaction17setTrustedOverlayERKNS_2spINS_14SurfaceControlEEEb", tx_set_trusted);
+    ok &= load_sym(libgui,    "_ZN7android21SurfaceComposerClient11Transaction4showERKNS_2spINS_14SurfaceControlEEE", tx_show);
+    ok &= load_sym(libgui,    "_ZN7android21SurfaceComposerClient11Transaction5applyEbb", tx_apply);
+    if (!ok) {
+        printf("[ERR] missing libgui/libbinder symbols\n");
+        close(g_drv_fd);
+        return 1;
+    }
 
     StrongPtr ps = ps_self();
     if (ps.ptr) ps_start_pool(ps.ptr);
@@ -386,7 +435,9 @@ int main(int argc, char **argv) {
     constexpr uint32_t kSurfW = 2560, kSurfH = 1600;
     StrongPtr sc{}, no_parent{};
     if (create_checked(client, name_buf, kSurfW, kSurfH, WINDOW_FORMAT_RGBA_8888, &sc, 0, &no_parent, meta_buf, nullptr) != 0 || !sc.ptr) {
-        close(g_drv_fd); return 1;
+        printf("[ERR] createSurfaceChecked failed\n");
+        close(g_drv_fd);
+        return 1;
     }
 
     const int32_t crop[4] = {0, 0, static_cast<int32_t>(kSurfW), static_cast<int32_t>(kSurfH)};
@@ -398,11 +449,20 @@ int main(int argc, char **argv) {
 
     StrongPtr surf = get_surface(sc.ptr);
     ANativeWindow *win = extract_native_window(surf.ptr);
-    if (!win) { close(g_drv_fd); return 1; }
+    if (!win) {
+        printf("[ERR] ANativeWindow not found\n");
+        close(g_drv_fd);
+        return 1;
+    }
 
     EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     eglInitialize(dpy, nullptr, nullptr);
-    const EGLint cfg_attribs[] = { EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE };
+    const EGLint cfg_attribs[] = {
+        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+        EGL_NONE
+    };
     EGLConfig egl_cfg = nullptr; EGLint num_cfg = 0, fmt = 0;
     eglChooseConfig(dpy, cfg_attribs, &egl_cfg, 1, &num_cfg);
     eglGetConfigAttrib(dpy, egl_cfg, EGL_NATIVE_VISUAL_ID, &fmt);
@@ -417,19 +477,32 @@ int main(int argc, char **argv) {
     eglQuerySurface(dpy, egl_surf, EGL_WIDTH, &sw);
     eglQuerySurface(dpy, egl_surf, EGL_HEIGHT, &sh);
     GlRenderer glr{};
-    if (!glr.init(sw, sh)) { close(g_drv_fd); return 1; }
+    if (!glr.init(sw, sh)) {
+        printf("[ERR] GLES2 shader init failed\n");
+        close(g_drv_fd);
+        return 1;
+    }
+    printf("[OK] Clean ESP Overlay %dx%d active\n", sw, sh);
+    fflush(stdout);
 
     uint64_t ue4_base = 0;
+    time_t last_status = 0;
 
     while (g_running) {
         if (g_bgmi_pid <= 0 || kill(g_bgmi_pid, 0) != 0) {
             g_bgmi_pid = find_pid("com.pubg.imobile");
             ue4_base = 0;
-            memset(g_cache, 0, sizeof(g_cache));
+            memset(g_fn_cache, 0, sizeof(g_fn_cache));
+            memset(g_actor_cache, 0, sizeof(g_actor_cache));
             if (g_bgmi_pid > 0) {
                 kdisp_mod_req m2{}; m2.pid = g_bgmi_pid;
                 strncpy(m2.name, "libUE4.so", sizeof(m2.name) - 1);
-                if (ioctl(g_drv_fd, KDISP_IOC_MOD_BASE, &m2) == 0) ue4_base = m2.base;
+                if (ioctl(g_drv_fd, KDISP_IOC_MOD_BASE, &m2) == 0) {
+                    ue4_base = m2.base;
+                    printf("[OK] Attached BGMI PID=%d libUE4=0x%llX\n",
+                           g_bgmi_pid, static_cast<unsigned long long>(ue4_base));
+                    fflush(stdout);
+                }
             }
         }
 
@@ -447,13 +520,14 @@ int main(int argc, char **argv) {
         int visible_count = 0;
         time_t now = time(nullptr);
 
-        uint64_t gn_p1 = read_val<uint64_t>(ue4_base + 0xEDDC120ULL);
+        uint64_t gn_p1  = read_val<uint64_t>(ue4_base + 0xEDDC120ULL);
         uint64_t gnames = is_valid_ptr(gn_p1) ? read_val<uint64_t>(gn_p1 + 0x110ULL) : 0;
-        uint64_t gw_p1 = read_val<uint64_t>(ue4_base + 0xF386000ULL);
+        uint64_t gw_p1  = read_val<uint64_t>(ue4_base + 0xF386000ULL);
         uint64_t uworld = is_valid_ptr(gw_p1) ? read_val<uint64_t>(gw_p1 - 0x20ULL) : 0;
-        uint64_t level = is_valid_ptr(uworld) ? read_val<uint64_t>(uworld + 0x30ULL) : 0;
-        uint64_t vm_p1 = read_val<uint64_t>(ue4_base + 0xF35CE70ULL);
-        uint64_t vbase = is_valid_ptr(vm_p1) ? read_val<uint64_t>(vm_p1 + 0xC0ULL) : 0;
+        uint64_t level  = is_valid_ptr(uworld) ? read_val<uint64_t>(uworld + 0x30ULL) : 0;
+        uint64_t vm_p1  = read_val<uint64_t>(ue4_base + 0xF35CE70ULL);
+        uint64_t vbase  = is_valid_ptr(vm_p1) ? read_val<uint64_t>(vm_p1 + 0xC0ULL) : 0;
+
         float vmat[16] = {0};
         bool has_vmat = is_valid_ptr(vbase) && read_mem(vbase + 0x9D0ULL, vmat, sizeof(vmat));
         uint64_t actors = is_valid_ptr(level) ? read_val<uint64_t>(level + 0xA0ULL) : 0;
@@ -467,9 +541,8 @@ int main(int argc, char **argv) {
             for (int i = 0; i < actor_count; ++i) {
                 uint64_t act = clean_ptr(read_val<uint64_t>(actors + static_cast<uint64_t>(i) * 8ULL));
                 if (!is_valid_ptr(act)) continue;
-                char cname[96];
-                if (!read_fname(gnames, read_val<uint32_t>(act + 0x18ULL), cname, sizeof(cname))) continue;
-                if (strstr(cname, "PlayerController")) {
+                uint32_t fid = read_val<uint32_t>(act + 0x18ULL);
+                if (classify_actor_id(gnames, fid) == FN_PC) {
                     local_pawn = clean_ptr(read_val<uint64_t>(act + 0x4B8ULL));
                     uint64_t cam_mgr = read_val<uint64_t>(act + 0x548ULL);
                     if (is_valid_ptr(cam_mgr)) {
@@ -486,9 +559,8 @@ int main(int argc, char **argv) {
                     uint64_t act = clean_ptr(read_val<uint64_t>(actors + static_cast<uint64_t>(i) * 8ULL));
                     if (!is_valid_ptr(act) || act == local_pawn) continue;
 
-                    char cname[96];
-                    if (!read_fname(gnames, read_val<uint32_t>(act + 0x18ULL), cname, sizeof(cname))) continue;
-                    if (!is_pawn_class(cname)) continue;
+                    uint32_t fid = read_val<uint32_t>(act + 0x18ULL);
+                    if (classify_actor_id(gnames, fid) != FN_PAWN) continue;
 
                     uint64_t mesh = read_val<uint64_t>(act + 0x510ULL);
                     if (!is_valid_ptr(mesh)) continue;
@@ -538,13 +610,13 @@ int main(int argc, char **argv) {
                     float cg = is_vis ? 1.0f  : 0.22f;
                     float cb = is_vis ? 0.35f : 0.22f;
 
-                    glr.draw_line(1280.0f, 48.0f, head_x, top_y, cr, cg, cb, 0.65f);
-                    glr.draw_rect(left_x, top_y, right_x, bot_y, cr, cg, cb, 0.95f);
+                    glr.draw_line(1280.0f, 48.0f, head_x, top_y, cr, cg, cb, 0.55f);
+                    glr.draw_corners(left_x, top_y, right_x, bot_y, cr, cg, cb, 0.95f);
 
                     float ratio = (hp > 100.0f) ? 1.0f : (hp / 100.0f);
                     float bar_h = (bot_y - top_y) * ratio;
-                    glr.draw_filled(left_x - 9.0f, top_y, left_x - 3.0f, bot_y, 0.0f, 0.0f, 0.0f, 0.65f);
-                    glr.draw_filled(left_x - 9.0f, bot_y - bar_h, left_x - 3.0f, bot_y, 0.1f, 1.0f, 0.3f, 0.95f);
+                    glr.draw_filled(left_x - 8.0f, top_y, left_x - 3.0f, bot_y, 0.0f, 0.0f, 0.0f, 0.65f);
+                    glr.draw_filled(left_x - 8.0f, bot_y - bar_h, left_x - 3.0f, bot_y, 0.1f, 1.0f, 0.3f, 0.95f);
 
                     char header_txt[52] = {0};
                     if (meta.team_id > 0) snprintf(header_txt, sizeof(header_txt), "[%d] %s", meta.team_id, meta.name);
@@ -570,6 +642,12 @@ int main(int argc, char **argv) {
         glr.draw_filled(bx - 14.0f, 12.0f, bx + bw + 14.0f, 42.0f, 0.06f, 0.07f, 0.10f, 0.80f);
         glr.draw_text(bx, 18.0f, 2.5f, banner, 1.0f, 0.30f, 0.30f, 0.98f);
 
+        if (now - last_status >= 5) {
+            printf("[LIVE] actors=%d enemies=%d vis=%d\n", actor_count, enemy_count, visible_count);
+            fflush(stdout);
+            last_status = now;
+        }
+
         eglSwapBuffers(dpy, egl_surf);
         usleep(16600);
     }
@@ -579,5 +657,6 @@ int main(int argc, char **argv) {
     eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     eglDestroySurface(dpy, egl_surf); eglDestroyContext(dpy, egl_ctx); eglTerminate(dpy);
     if (g_drv_fd >= 0) close(g_drv_fd);
+    printf("[OK] Cleanly stopped and hid overlay\n");
     return 0;
 }
