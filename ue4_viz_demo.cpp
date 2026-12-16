@@ -40,7 +40,7 @@ struct FTransform {
 
 struct VizConfig {
     float max_dist_m    = 350.0f;
-    float radar_range_m = 60.0f;
+    float radar_range_m = 120.0f;
     bool draw_boxes     = true;
     bool full_box       = false;
     bool draw_bones     = true;
@@ -328,6 +328,8 @@ static bool read_bone_world(uint64_t bone_arr, int32_t bone_cnt, const FTransfor
     if (!is_valid_ptr(bone_arr) || idx < 0 || idx >= bone_cnt || bone_cnt > 256) return false;
     FTransform b{};
     if (!read_mem(bone_arr + static_cast<uint64_t>(idx) * sizeof(FTransform), &b, sizeof(b))) return false;
+    if (!std::isfinite(b.trans[0]) || !std::isfinite(b.trans[1]) || !std::isfinite(b.trans[2])) return false;
+    if (fabsf(b.trans[0]) > 2000.0f || fabsf(b.trans[1]) > 2000.0f || fabsf(b.trans[2]) > 2000.0f) return false;
     out = transform_point(c2w, {b.trans[0], b.trans[1], b.trans[2]});
     return std::isfinite(out.x) && std::isfinite(out.y) && std::isfinite(out.z);
 }
@@ -544,7 +546,7 @@ static ANativeWindow *extract_native_window(void *surface_obj) {
 static void draw_bone_chain(GlRenderer &glr, const float vmat[16], float half_w, float half_h,
                             uint64_t bone_arr, int32_t bone_cnt, const FTransform &c2w,
                             const int *indices, int count,
-                            float r = 1.0f, float g = 0.85f, float b = 0.20f, float a = 0.90f) {
+                            float r, float g, float b, float a) {
     float prev_x = 0.0f, prev_y = 0.0f;
     bool has_prev = false;
     for (int i = 0; i < count; ++i) {
@@ -564,19 +566,37 @@ static void draw_bone_chain(GlRenderer &glr, const float vmat[16], float half_w,
     }
 }
 
-static void draw_full_body_skeleton(GlRenderer &glr, const float vmat[16], float half_w, float half_h,
-                                    uint64_t bone_arr, int32_t bone_cnt, const FTransform &c2w) {
-    static const int kSpineHead[] = {1, 2, 4, 5, 6, 8};
-    static const int kLeftArm[]   = {5, 11, 12, 13};
-    static const int kRightArm[]  = {5, 17, 18, 19};
-    static const int kLeftLeg[]   = {1, 23, 24, 25};
-    static const int kRightLeg[]  = {1, 27, 28, 29};
+static bool resolve_bone_array(uint64_t mesh, const EngineOffsets &off, uint64_t &out_arr, int32_t &out_cnt) {
+    const int64_t deltas[] = {0, -0x10, 0x10, 0x20, -0x20, 0x30};
+    for (int64_t d : deltas) {
+        uint64_t arr = clean_ptr(read_val<uint64_t>(static_cast<uint64_t>(static_cast<int64_t>(mesh + off.bone_arr_off) + d)));
+        int32_t cnt = read_val<int32_t>(static_cast<uint64_t>(static_cast<int64_t>(mesh + off.bone_cnt_off) + d));
+        if (is_valid_ptr(arr) && cnt >= 10 && cnt <= 256) {
+            out_arr = arr;
+            out_cnt = cnt;
+            return true;
+        }
+    }
+    return false;
+}
 
-    draw_bone_chain(glr, vmat, half_w, half_h, bone_arr, bone_cnt, c2w, kSpineHead, 6, 1.0f, 0.90f, 0.20f, 0.92f);
-    draw_bone_chain(glr, vmat, half_w, half_h, bone_arr, bone_cnt, c2w, kLeftArm,   4, 0.35f, 0.90f, 1.00f, 0.88f);
-    draw_bone_chain(glr, vmat, half_w, half_h, bone_arr, bone_cnt, c2w, kRightArm,  4, 0.35f, 0.90f, 1.00f, 0.88f);
-    draw_bone_chain(glr, vmat, half_w, half_h, bone_arr, bone_cnt, c2w, kLeftLeg,   4, 0.85f, 0.70f, 1.00f, 0.88f);
-    draw_bone_chain(glr, vmat, half_w, half_h, bone_arr, bone_cnt, c2w, kRightLeg,  4, 0.85f, 0.70f, 1.00f, 0.88f);
+static void draw_full_body_skeleton(GlRenderer &glr, const float vmat[16], float half_w, float half_h,
+                                    uint64_t mesh, const EngineOffsets &off, const FTransform &c2w) {
+    uint64_t bone_arr = 0;
+    int32_t bone_cnt = 0;
+    if (!resolve_bone_array(mesh, off, bone_arr, bone_cnt)) return;
+
+    static const int kSpineHead[] = {0, 1, 2, 4, 5, 6, 8};
+    static const int kLeftArm[]   = {5, 11, 12, 13, 14};
+    static const int kRightArm[]  = {5, 17, 18, 19, 20};
+    static const int kLeftLeg[]   = {0, 22, 23, 24, 25};
+    static const int kRightLeg[]  = {0, 26, 27, 28, 29};
+
+    draw_bone_chain(glr, vmat, half_w, half_h, bone_arr, bone_cnt, c2w, kSpineHead, 7, 1.0f, 0.90f, 0.20f, 0.95f);
+    draw_bone_chain(glr, vmat, half_w, half_h, bone_arr, bone_cnt, c2w, kLeftArm,   5, 0.35f, 0.90f, 1.00f, 0.92f);
+    draw_bone_chain(glr, vmat, half_w, half_h, bone_arr, bone_cnt, c2w, kRightArm,  5, 0.35f, 0.90f, 1.00f, 0.92f);
+    draw_bone_chain(glr, vmat, half_w, half_h, bone_arr, bone_cnt, c2w, kLeftLeg,   5, 0.85f, 0.70f, 1.00f, 0.92f);
+    draw_bone_chain(glr, vmat, half_w, half_h, bone_arr, bone_cnt, c2w, kRightLeg,  5, 0.85f, 0.70f, 1.00f, 0.92f);
 }
 
 int main(int argc, char **argv) {
@@ -755,15 +775,13 @@ int main(int argc, char **argv) {
         glClear(GL_COLOR_BUFFER_BIT);
         glr.begin_frame();
 
-        float radar_x = half_w - 220.0f;
-        float radar_y = half_h - 140.0f;
-        constexpr float kRadarR = 78.0f;
+        constexpr float kRadarX = 140.0f, kRadarY = 140.0f, kRadarR = 100.0f;
         if (cfg.draw_radar) {
-            glr.draw_circle(radar_x, radar_y, kRadarR, 0.35f, 0.85f, 1.0f, 0.70f);
-            glr.draw_circle(radar_x, radar_y, kRadarR * 0.5f, 0.35f, 0.85f, 1.0f, 0.30f);
-            glr.draw_line(radar_x - kRadarR, radar_y, radar_x + kRadarR, radar_y, 0.35f, 0.85f, 1.0f, 0.25f);
-            glr.draw_line(radar_x, radar_y - kRadarR, radar_x, radar_y + kRadarR, 0.35f, 0.85f, 1.0f, 0.25f);
-            glr.draw_filled(radar_x - 3.0f, radar_y - 3.0f, radar_x + 3.0f, radar_y + 3.0f, 1.0f, 1.0f, 1.0f, 0.95f);
+            glr.draw_circle(kRadarX, kRadarY, kRadarR, 0.35f, 0.85f, 1.0f, 0.70f);
+            glr.draw_circle(kRadarX, kRadarY, kRadarR * 0.5f, 0.35f, 0.85f, 1.0f, 0.30f);
+            glr.draw_line(kRadarX - kRadarR, kRadarY, kRadarX + kRadarR, kRadarY, 0.35f, 0.85f, 1.0f, 0.25f);
+            glr.draw_line(kRadarX, kRadarY - kRadarR, kRadarX, kRadarY + kRadarR, 0.35f, 0.85f, 1.0f, 0.25f);
+            glr.draw_filled(kRadarX - 3.0f, kRadarY - 3.0f, kRadarX + 3.0f, kRadarY + 3.0f, 1.0f, 1.0f, 1.0f, 0.95f);
         }
 
         int enemy_count = 0, bot_count = 0, actor_count = 0;
@@ -841,8 +859,10 @@ int main(int argc, char **argv) {
 
                         float last_submit = read_val<float>(mesh + off.last_submit_off);
                         float last_render = read_val<float>(mesh + off.last_render_off);
-                        bool is_vis = (last_render > 0.0f) && (fabsf(last_submit - last_render) < 0.06f);
+                        bool is_vis = (last_render > 0.0f) && (last_submit > 0.0f) &&
+                                      (fabsf(last_submit - last_render) < 0.015f);
 
+                        // Green when open/visible, Red when behind cover/occluded
                         float cr = is_vis ? 0.15f : 1.0f;
                         float cg = is_vis ? 1.0f  : 0.22f;
                         float cb = is_vis ? 0.35f : 0.22f;
@@ -851,8 +871,8 @@ int main(int argc, char **argv) {
                             float yaw_rad = cam_rot.yaw * 0.01745329f;
                             float rel_x = (dx * sinf(yaw_rad) - dy * cosf(yaw_rad)) / 100.0f;
                             float rel_y = (dx * cosf(yaw_rad) + dy * sinf(yaw_rad)) / 100.0f;
-                            float rx = radar_x + (rel_x / cfg.radar_range_m) * (kRadarR - 5.0f);
-                            float ry = radar_y - (rel_y / cfg.radar_range_m) * (kRadarR - 5.0f);
+                            float rx = kRadarX + (rel_x / cfg.radar_range_m) * (kRadarR - 6.0f);
+                            float ry = kRadarY - (rel_y / cfg.radar_range_m) * (kRadarR - 6.0f);
                             glr.draw_filled(rx - 3.5f, ry - 3.5f, rx + 3.5f, ry + 3.5f, cr, cg, cb, 0.95f);
                         }
 
@@ -904,9 +924,7 @@ int main(int argc, char **argv) {
                         uint32_t c2w_off = resolve_c2w_offset(mesh, pos);
                         FTransform c2w{};
                         if (cfg.draw_bones && c2w_off != 0 && read_mem(mesh + c2w_off, &c2w, sizeof(c2w))) {
-                            uint64_t bone_arr = read_val<uint64_t>(mesh + off.bone_arr_off);
-                            int32_t bone_cnt = read_val<int32_t>(mesh + off.bone_cnt_off);
-                            draw_full_body_skeleton(glr, vmat, half_w, half_h, bone_arr, bone_cnt, c2w);
+                            draw_full_body_skeleton(glr, vmat, half_w, half_h, mesh, off, c2w);
                         }
 
                         if (cfg.draw_labels) {
