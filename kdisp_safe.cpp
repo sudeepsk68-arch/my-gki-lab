@@ -2,7 +2,6 @@
 #include <GLES2/gl2.h>
 #include <android/native_window.h>
 #include <cctype>
-#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -14,6 +13,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
 #include <unistd.h>
 
 struct kdisp_read_req { int32_t pid; uint32_t size; uint64_t addr; uint64_t buf; };
@@ -29,6 +29,15 @@ struct StrongPtr {
     ~StrongPtr() {}
 };
 
+struct ActorMetaCache {
+    uint64_t pawn;
+    int32_t team_id;
+    char name[36];
+    time_t updated_at;
+};
+
+static constexpr int kMaxCache = 128;
+static ActorMetaCache g_cache[kMaxCache] = {};
 static volatile sig_atomic_t g_running = 1;
 static int g_drv_fd = -1;
 static pid_t g_bgmi_pid = -1;
@@ -91,7 +100,14 @@ static bool read_fname(uint64_t gnames_arr, uint32_t id, char *out, size_t max_l
     return true;
 }
 
-static void read_player_name(uint64_t pawn, char *out, size_t max_len) {
+static int32_t read_team_id_raw(uint64_t pawn) {
+    int32_t tid = read_val<int32_t>(pawn + 0x938ULL);
+    if (tid > 0 && tid < 10000) return tid;
+    int32_t alt = read_val<int32_t>(pawn + 0x9A8ULL);
+    return (alt > 0 && alt < 1000) ? alt : 0;
+}
+
+static void read_player_name_raw(uint64_t pawn, char *out, size_t max_len) {
     uint64_t data = read_val<uint64_t>(pawn + 0x960ULL);
     int32_t count = read_val<int32_t>(pawn + 0x968ULL);
     int32_t maxc  = read_val<int32_t>(pawn + 0x96CULL);
@@ -109,6 +125,25 @@ static void read_player_name(uint64_t pawn, char *out, size_t max_len) {
     }
     strncpy(out, "PLAYER", max_len - 1);
     out[max_len - 1] = '\0';
+}
+
+static const ActorMetaCache &get_cached_meta(uint64_t pawn, time_t now) {
+    int slot = -1;
+    int oldest_slot = 0;
+    for (int i = 0; i < kMaxCache; ++i) {
+        if (g_cache[i].pawn == pawn) { slot = i; break; }
+        if (g_cache[i].pawn == 0 && slot < 0) slot = i;
+        if (g_cache[i].updated_at < g_cache[oldest_slot].updated_at) oldest_slot = i;
+    }
+    if (slot < 0) slot = oldest_slot;
+    ActorMetaCache &entry = g_cache[slot];
+    if (entry.pawn != pawn || (now - entry.updated_at) >= 1) {
+        entry.pawn = pawn;
+        entry.team_id = read_team_id_raw(pawn);
+        read_player_name_raw(pawn, entry.name, sizeof(entry.name));
+        entry.updated_at = now;
+    }
+    return entry;
 }
 
 static bool is_pawn_class(const char *n) {
@@ -270,36 +305,27 @@ static ANativeWindow *extract_native_window(void *surface_obj) {
     return nullptr;
 }
 
-static int32_t read_team_id(uint64_t pawn) {
-    int32_t tid = read_val<int32_t>(pawn + 0x938ULL);
-    if (tid > 0 && tid < 10000) return tid;
-    int32_t alt = read_val<int32_t>(pawn + 0x9A8ULL);
-    return (alt > 0 && alt < 1000) ? alt : 0;
-}
-
-int main() {
+int main(int argc, char **argv) {
     signal(SIGINT, on_sigint);
     signal(SIGTERM, on_sigint);
 
-    g_bgmi_pid = find_pid("com.pubg.imobile");
-    if (g_bgmi_pid <= 0) { printf("FAIL: com.pubg.imobile is not running\n"); return 1; }
-    g_drv_fd = open("/dev/kdisp_sync", O_RDWR);
-    if (g_drv_fd < 0) { printf("FAIL: open /dev/kdisp_sync failed (%s)\n", strerror(errno)); return 1; }
-
-    kdisp_mod_req mreq{};
-    mreq.pid = g_bgmi_pid;
-    strncpy(mreq.name, "libUE4.so", sizeof(mreq.name) - 1);
-    if (ioctl(g_drv_fd, KDISP_IOC_MOD_BASE, &mreq) != 0) {
-        printf("FAIL: libUE4.so lookup failed\n"); close(g_drv_fd); return 1;
+    // Mask process comm and cmdline so ps / proc scans show a neutral kernel thread name
+    prctl(PR_SET_NAME, "kworker/u16:2", 0, 0, 0);
+    if (argc > 0 && argv[0]) {
+        size_t len = strlen(argv[0]);
+        memset(argv[0], 0, len);
+        strncpy(argv[0], "kworker/u16:2", len);
     }
-    uint64_t ue4_base = mreq.base;
-    printf("Full Safe ESP active: PID=%d libUE4=0x%llX\n",
-           g_bgmi_pid, static_cast<unsigned long long>(ue4_base));
+
+    g_drv_fd = open("/dev/kdisp_sync", O_RDWR);
+    if (g_drv_fd < 0) return 1;
+    // Remove /dev/kdisp_sync from filesystem while keeping open fd alive
+    unlink("/dev/kdisp_sync");
 
     void *libbinder = dlopen("/system/lib64/libbinder.so", RTLD_NOW);
     void *libutils  = dlopen("/system/lib64/libutils.so", RTLD_NOW);
     void *libgui    = dlopen("/system/lib64/libgui.so", RTLD_NOW);
-    if (!libbinder || !libutils || !libgui) { printf("FAIL: dlopen failed\n"); return 1; }
+    if (!libbinder || !libutils || !libgui) { close(g_drv_fd); return 1; }
 
     using PsSelfFn = StrongPtr (*)();
     using PsStartPoolFn = void (*)(void *);
@@ -349,18 +375,18 @@ int main() {
     ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11Transaction17setTrustedOverlayERKNS_2spINS_14SurfaceControlEEEb", tx_set_trusted);
     ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11Transaction4showERKNS_2spINS_14SurfaceControlEEE", tx_show);
     ok &= load_sym(libgui, "_ZN7android21SurfaceComposerClient11Transaction5applyEbb", tx_apply);
-    if (!ok) { printf("FAIL: missing SurfaceFlinger symbols\n"); return 1; }
+    if (!ok) { close(g_drv_fd); return 1; }
 
     StrongPtr ps = ps_self();
     if (ps.ptr) ps_start_pool(ps.ptr);
     void *client = calloc(1, 1024); scc_ctor(client); inc_strong(client, client);
-    alignas(8) uint8_t name_buf[64] = {0}; str8_ctor(name_buf, "kdisp_safe_ovl");
+    alignas(8) uint8_t name_buf[64] = {0}; str8_ctor(name_buf, "SurfaceView");
     alignas(16) uint8_t meta_buf[256] = {0}; meta_ctor(meta_buf);
 
     constexpr uint32_t kSurfW = 2560, kSurfH = 1600;
     StrongPtr sc{}, no_parent{};
     if (create_checked(client, name_buf, kSurfW, kSurfH, WINDOW_FORMAT_RGBA_8888, &sc, 0, &no_parent, meta_buf, nullptr) != 0 || !sc.ptr) {
-        printf("FAIL: createSurfaceChecked failed\n"); return 1;
+        close(g_drv_fd); return 1;
     }
 
     const int32_t crop[4] = {0, 0, static_cast<int32_t>(kSurfW), static_cast<int32_t>(kSurfH)};
@@ -372,7 +398,7 @@ int main() {
 
     StrongPtr surf = get_surface(sc.ptr);
     ANativeWindow *win = extract_native_window(surf.ptr);
-    if (!win) { printf("FAIL: ANativeWindow not found\n"); return 1; }
+    if (!win) { close(g_drv_fd); return 1; }
 
     EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     eglInitialize(dpy, nullptr, nullptr);
@@ -391,15 +417,15 @@ int main() {
     eglQuerySurface(dpy, egl_surf, EGL_WIDTH, &sw);
     eglQuerySurface(dpy, egl_surf, EGL_HEIGHT, &sh);
     GlRenderer glr{};
-    if (!glr.init(sw, sh)) { printf("FAIL: GLES2 shader init failed\n"); return 1; }
+    if (!glr.init(sw, sh)) { close(g_drv_fd); return 1; }
 
-    printf("Full Safe ESP 2560x1600 running (Ctrl+C to stop)...\n");
-    fflush(stdout);
-    time_t last_log = 0;
+    uint64_t ue4_base = 0;
 
     while (g_running) {
-        if (kill(g_bgmi_pid, 0) != 0) {
+        if (g_bgmi_pid <= 0 || kill(g_bgmi_pid, 0) != 0) {
             g_bgmi_pid = find_pid("com.pubg.imobile");
+            ue4_base = 0;
+            memset(g_cache, 0, sizeof(g_cache));
             if (g_bgmi_pid > 0) {
                 kdisp_mod_req m2{}; m2.pid = g_bgmi_pid;
                 strncpy(m2.name, "libUE4.so", sizeof(m2.name) - 1);
@@ -411,136 +437,132 @@ int main() {
         glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
         glClear(GL_COLOR_BUFFER_BIT);
 
+        if (g_bgmi_pid <= 0 || ue4_base == 0) {
+            eglSwapBuffers(dpy, egl_surf);
+            usleep(250000);
+            continue;
+        }
+
         int enemy_count = 0;
         int visible_count = 0;
+        time_t now = time(nullptr);
 
-        if (g_bgmi_pid > 0 && ue4_base != 0) {
-            uint64_t gn_p1 = read_val<uint64_t>(ue4_base + 0xEDDC120ULL);
-            uint64_t gnames = is_valid_ptr(gn_p1) ? read_val<uint64_t>(gn_p1 + 0x110ULL) : 0;
-            uint64_t gw_p1 = read_val<uint64_t>(ue4_base + 0xF386000ULL);
-            uint64_t uworld = is_valid_ptr(gw_p1) ? read_val<uint64_t>(gw_p1 - 0x20ULL) : 0;
-            uint64_t level = is_valid_ptr(uworld) ? read_val<uint64_t>(uworld + 0x30ULL) : 0;
-            uint64_t vm_p1 = read_val<uint64_t>(ue4_base + 0xF35CE70ULL);
-            uint64_t vbase = is_valid_ptr(vm_p1) ? read_val<uint64_t>(vm_p1 + 0xC0ULL) : 0;
-            float vmat[16] = {0};
-            bool has_vmat = is_valid_ptr(vbase) && read_mem(vbase + 0x9D0ULL, vmat, sizeof(vmat));
-            uint64_t actors = is_valid_ptr(level) ? read_val<uint64_t>(level + 0xA0ULL) : 0;
-            int32_t actor_count = is_valid_ptr(level) ? read_val<int32_t>(level + 0xA8ULL) : 0;
+        uint64_t gn_p1 = read_val<uint64_t>(ue4_base + 0xEDDC120ULL);
+        uint64_t gnames = is_valid_ptr(gn_p1) ? read_val<uint64_t>(gn_p1 + 0x110ULL) : 0;
+        uint64_t gw_p1 = read_val<uint64_t>(ue4_base + 0xF386000ULL);
+        uint64_t uworld = is_valid_ptr(gw_p1) ? read_val<uint64_t>(gw_p1 - 0x20ULL) : 0;
+        uint64_t level = is_valid_ptr(uworld) ? read_val<uint64_t>(uworld + 0x30ULL) : 0;
+        uint64_t vm_p1 = read_val<uint64_t>(ue4_base + 0xF35CE70ULL);
+        uint64_t vbase = is_valid_ptr(vm_p1) ? read_val<uint64_t>(vm_p1 + 0xC0ULL) : 0;
+        float vmat[16] = {0};
+        bool has_vmat = is_valid_ptr(vbase) && read_mem(vbase + 0x9D0ULL, vmat, sizeof(vmat));
+        uint64_t actors = is_valid_ptr(level) ? read_val<uint64_t>(level + 0xA0ULL) : 0;
+        int32_t actor_count = is_valid_ptr(level) ? read_val<int32_t>(level + 0xA8ULL) : 0;
 
-            uint64_t local_pawn = 0;
-            float cam_loc[3] = {0};
-            bool has_cam = false;
+        uint64_t local_pawn = 0;
+        float cam_loc[3] = {0};
+        bool has_cam = false;
 
-            if (is_valid_ptr(gnames) && is_valid_ptr(actors) && actor_count > 0 && actor_count <= 15000) {
+        if (is_valid_ptr(gnames) && is_valid_ptr(actors) && actor_count > 0 && actor_count <= 15000) {
+            for (int i = 0; i < actor_count; ++i) {
+                uint64_t act = clean_ptr(read_val<uint64_t>(actors + static_cast<uint64_t>(i) * 8ULL));
+                if (!is_valid_ptr(act)) continue;
+                char cname[96];
+                if (!read_fname(gnames, read_val<uint32_t>(act + 0x18ULL), cname, sizeof(cname))) continue;
+                if (strstr(cname, "PlayerController")) {
+                    local_pawn = clean_ptr(read_val<uint64_t>(act + 0x4B8ULL));
+                    uint64_t cam_mgr = read_val<uint64_t>(act + 0x548ULL);
+                    if (is_valid_ptr(cam_mgr)) {
+                        has_cam = read_mem(cam_mgr + 0x530ULL, cam_loc, sizeof(cam_loc));
+                    }
+                    break;
+                }
+            }
+
+            int32_t local_team = is_valid_ptr(local_pawn) ? read_team_id_raw(local_pawn) : 0;
+
+            if (has_vmat) {
                 for (int i = 0; i < actor_count; ++i) {
                     uint64_t act = clean_ptr(read_val<uint64_t>(actors + static_cast<uint64_t>(i) * 8ULL));
-                    if (!is_valid_ptr(act)) continue;
+                    if (!is_valid_ptr(act) || act == local_pawn) continue;
+
                     char cname[96];
                     if (!read_fname(gnames, read_val<uint32_t>(act + 0x18ULL), cname, sizeof(cname))) continue;
-                    if (strstr(cname, "PlayerController")) {
-                        local_pawn = clean_ptr(read_val<uint64_t>(act + 0x4B8ULL));
-                        uint64_t cam_mgr = read_val<uint64_t>(act + 0x548ULL);
-                        if (is_valid_ptr(cam_mgr)) {
-                            has_cam = read_mem(cam_mgr + 0x530ULL, cam_loc, sizeof(cam_loc));
-                        }
-                        break;
+                    if (!is_pawn_class(cname)) continue;
+
+                    uint64_t mesh = read_val<uint64_t>(act + 0x510ULL);
+                    if (!is_valid_ptr(mesh)) continue;
+
+                    float hp = read_val<float>(act + 0xE70ULL);
+                    if (hp <= 0.0f || hp > 250.0f) continue;
+
+                    const ActorMetaCache &meta = get_cached_meta(act, now);
+                    if (local_team > 0 && meta.team_id == local_team) continue;
+
+                    uint64_t root = read_val<uint64_t>(act + 0x150ULL);
+                    if (!is_valid_ptr(root)) continue;
+                    float pos[3] = {0};
+                    if (!read_mem(root + 0x128ULL, pos, sizeof(pos))) continue;
+
+                    float dist_m = 0.0f;
+                    if (has_cam) {
+                        float dx = pos[0] - cam_loc[0];
+                        float dy = pos[1] - cam_loc[1];
+                        float dz = pos[2] - cam_loc[2];
+                        dist_m = sqrtf(dx * dx + dy * dy + dz * dz) / 100.0f;
+                        if (dist_m > 400.0f) continue;
                     }
-                }
 
-                int32_t local_team = is_valid_ptr(local_pawn) ? read_team_id(local_pawn) : 0;
+                    ++enemy_count;
 
-                if (has_vmat) {
-                    for (int i = 0; i < actor_count; ++i) {
-                        uint64_t act = clean_ptr(read_val<uint64_t>(actors + static_cast<uint64_t>(i) * 8ULL));
-                        if (!is_valid_ptr(act) || act == local_pawn) continue;
+                    float last_submit = read_val<float>(mesh + 0x484ULL);
+                    float last_render = read_val<float>(mesh + 0x48CULL);
+                    bool is_vis = (last_render > 0.0f) && (fabsf(last_submit - last_render) < 0.06f);
+                    if (is_vis) ++visible_count;
 
-                        char cname[96];
-                        if (!read_fname(gnames, read_val<uint32_t>(act + 0x18ULL), cname, sizeof(cname))) continue;
-                        if (!is_pawn_class(cname)) continue;
+                    float foot_x = 0.0f, foot_y = 0.0f, foot_depth = 0.0f;
+                    float head_x = 0.0f, head_y = 0.0f, head_depth = 0.0f;
+                    if (!w2s_landscape(vmat, pos[0], pos[1], pos[2] - 88.0f, foot_x, foot_y, foot_depth)) continue;
+                    if (!w2s_landscape(vmat, pos[0], pos[1], pos[2] + 92.0f, head_x, head_y, head_depth)) continue;
+                    if (foot_depth < 40.0f) continue;
+                    if (!has_cam) dist_m = foot_depth / 100.0f;
 
-                        uint64_t mesh = read_val<uint64_t>(act + 0x510ULL);
-                        if (!is_valid_ptr(mesh)) continue;
+                    float box_h = fabsf(foot_y - head_y);
+                    if (box_h < 6.0f || box_h > 1400.0f) continue;
+                    float box_w = box_h * 0.48f;
+                    float top_y = (head_y < foot_y) ? head_y : foot_y;
+                    float bot_y = (head_y > foot_y) ? head_y : foot_y;
+                    float left_x = head_x - box_w * 0.5f, right_x = head_x + box_w * 0.5f;
 
-                        float hp = read_val<float>(act + 0xE70ULL);
-                        if (hp <= 0.0f || hp > 250.0f) continue;
+                    float cr = is_vis ? 0.15f : 1.0f;
+                    float cg = is_vis ? 1.0f  : 0.22f;
+                    float cb = is_vis ? 0.35f : 0.22f;
 
-                        int32_t team_id = read_team_id(act);
-                        if (local_team > 0 && team_id == local_team) continue;
+                    glr.draw_line(1280.0f, 48.0f, head_x, top_y, cr, cg, cb, 0.65f);
+                    glr.draw_rect(left_x, top_y, right_x, bot_y, cr, cg, cb, 0.95f);
 
-                        uint64_t root = read_val<uint64_t>(act + 0x150ULL);
-                        if (!is_valid_ptr(root)) continue;
-                        float pos[3] = {0};
-                        if (!read_mem(root + 0x128ULL, pos, sizeof(pos))) continue;
+                    float ratio = (hp > 100.0f) ? 1.0f : (hp / 100.0f);
+                    float bar_h = (bot_y - top_y) * ratio;
+                    glr.draw_filled(left_x - 9.0f, top_y, left_x - 3.0f, bot_y, 0.0f, 0.0f, 0.0f, 0.65f);
+                    glr.draw_filled(left_x - 9.0f, bot_y - bar_h, left_x - 3.0f, bot_y, 0.1f, 1.0f, 0.3f, 0.95f);
 
-                        float dist_m = 0.0f;
-                        if (has_cam) {
-                            float dx = pos[0] - cam_loc[0];
-                            float dy = pos[1] - cam_loc[1];
-                            float dz = pos[2] - cam_loc[2];
-                            dist_m = sqrtf(dx * dx + dy * dy + dz * dz) / 100.0f;
-                            if (dist_m > 400.0f) continue;
-                        }
+                    char header_txt[52] = {0};
+                    if (meta.team_id > 0) snprintf(header_txt, sizeof(header_txt), "[%d] %s", meta.team_id, meta.name);
+                    else snprintf(header_txt, sizeof(header_txt), "%s", meta.name);
 
-                        // Count all nearby enemies in 360 degrees before WorldToScreen culling
-                        ++enemy_count;
+                    float h_w = static_cast<float>(strlen(header_txt)) * 12.0f;
+                    float hx = head_x - h_w * 0.5f;
+                    glr.draw_filled(hx - 4.0f, top_y - 22.0f, hx + h_w + 4.0f, top_y - 4.0f, 0.05f, 0.05f, 0.08f, 0.72f);
+                    glr.draw_text(hx, top_y - 19.0f, 2.0f, header_txt, 1.0f, 1.0f, 1.0f, 0.98f);
 
-                        // Visibility check via Mesh +0x484 (LastSubmitTime) vs +0x48C (LastRenderTimeOnScreen)
-                        float last_submit = read_val<float>(mesh + 0x484ULL);
-                        float last_render = read_val<float>(mesh + 0x48CULL);
-                        bool is_vis = (last_render > 0.0f) && (fabsf(last_submit - last_render) < 0.06f);
-                        if (is_vis) ++visible_count;
-
-                        float foot_x = 0.0f, foot_y = 0.0f, foot_depth = 0.0f;
-                        float head_x = 0.0f, head_y = 0.0f, head_depth = 0.0f;
-                        if (!w2s_landscape(vmat, pos[0], pos[1], pos[2] - 88.0f, foot_x, foot_y, foot_depth)) continue;
-                        if (!w2s_landscape(vmat, pos[0], pos[1], pos[2] + 92.0f, head_x, head_y, head_depth)) continue;
-                        if (foot_depth < 40.0f) continue;
-                        if (!has_cam) dist_m = foot_depth / 100.0f;
-
-                        float box_h = fabsf(foot_y - head_y);
-                        if (box_h < 6.0f || box_h > 1400.0f) continue;
-                        float box_w = box_h * 0.48f;
-                        float top_y = (head_y < foot_y) ? head_y : foot_y;
-                        float bot_y = (head_y > foot_y) ? head_y : foot_y;
-                        float left_x = head_x - box_w * 0.5f, right_x = head_x + box_w * 0.5f;
-
-                        // Green when visible in line of sight, Red when occluded behind cover
-                        float cr = is_vis ? 0.15f : 1.0f;
-                        float cg = is_vis ? 1.0f  : 0.22f;
-                        float cb = is_vis ? 0.35f : 0.22f;
-
-                        glr.draw_line(1280.0f, 48.0f, head_x, top_y, cr, cg, cb, 0.65f);
-                        glr.draw_rect(left_x, top_y, right_x, bot_y, cr, cg, cb, 0.95f);
-
-                        // Vertical health bar on left edge
-                        float ratio = (hp > 100.0f) ? 1.0f : (hp / 100.0f);
-                        float bar_h = (bot_y - top_y) * ratio;
-                        glr.draw_filled(left_x - 9.0f, top_y, left_x - 3.0f, bot_y, 0.0f, 0.0f, 0.0f, 0.65f);
-                        glr.draw_filled(left_x - 9.0f, bot_y - bar_h, left_x - 3.0f, bot_y, 0.1f, 1.0f, 0.3f, 0.95f);
-
-                        // Team number + player name label above box
-                        char pname[36] = {0};
-                        read_player_name(act, pname, sizeof(pname));
-                        char header_txt[52] = {0};
-                        if (team_id > 0) snprintf(header_txt, sizeof(header_txt), "[%d] %s", team_id, pname);
-                        else snprintf(header_txt, sizeof(header_txt), "%s", pname);
-
-                        float h_w = static_cast<float>(strlen(header_txt)) * 12.0f;
-                        float hx = head_x - h_w * 0.5f;
-                        glr.draw_filled(hx - 4.0f, top_y - 22.0f, hx + h_w + 4.0f, top_y - 4.0f, 0.05f, 0.05f, 0.08f, 0.72f);
-                        glr.draw_text(hx, top_y - 19.0f, 2.0f, header_txt, 1.0f, 1.0f, 1.0f, 0.98f);
-
-                        // Distance tag below box
-                        char dist_txt[20] = {0};
-                        snprintf(dist_txt, sizeof(dist_txt), "%dM", static_cast<int>(dist_m + 0.5f));
-                        float d_w = static_cast<float>(strlen(dist_txt)) * 12.0f;
-                        glr.draw_text(head_x - d_w * 0.5f, bot_y + 5.0f, 2.0f, dist_txt, 1.0f, 0.9f, 0.25f, 0.98f);
-                    }
+                    char dist_txt[20] = {0};
+                    snprintf(dist_txt, sizeof(dist_txt), "%dM", static_cast<int>(dist_m + 0.5f));
+                    float d_w = static_cast<float>(strlen(dist_txt)) * 12.0f;
+                    glr.draw_text(head_x - d_w * 0.5f, bot_y + 5.0f, 2.0f, dist_txt, 1.0f, 0.9f, 0.25f, 0.98f);
                 }
             }
         }
 
-        // Top-center enemy counter banner
         char banner[40] = {0};
         snprintf(banner, sizeof(banner), "ENEMIES: %d  VIS: %d", enemy_count, visible_count);
         float bw = static_cast<float>(strlen(banner)) * 15.0f;
@@ -548,12 +570,6 @@ int main() {
         glr.draw_filled(bx - 14.0f, 12.0f, bx + bw + 14.0f, 42.0f, 0.06f, 0.07f, 0.10f, 0.80f);
         glr.draw_text(bx, 18.0f, 2.5f, banner, 1.0f, 0.30f, 0.30f, 0.98f);
 
-        time_t now = time(nullptr);
-        if (now - last_log >= 2) {
-            printf("[SAFE ESP] enemies=%d visible=%d\n", enemy_count, visible_count);
-            fflush(stdout);
-            last_log = now;
-        }
         eglSwapBuffers(dpy, egl_surf);
         usleep(16600);
     }
@@ -563,6 +579,5 @@ int main() {
     eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     eglDestroySurface(dpy, egl_surf); eglDestroyContext(dpy, egl_ctx); eglTerminate(dpy);
     if (g_drv_fd >= 0) close(g_drv_fd);
-    printf("Full Safe ESP exited cleanly.\n");
     return 0;
 }
