@@ -1,0 +1,28 @@
+name: Build UE4 Telemetry Overlay Demo
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'ue4_viz_demo.cpp'
+      - '.github/workflows/build-viz-demo.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile arm64 ue4_viz_demo with Android NDK
+        run: |
+          CXX="${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang++"
+          "$CXX" -O2 -Wall -static-libstdc++ -o ue4_viz_demo ue4_viz_demo.cpp -lEGL -lGLESv2 -landroid -ldl -lm
+          "${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" ue4_viz_demo
+
+      - name: Upload ue4_viz_demo artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ue4-viz-demo
+          path: ue4_viz_demo
+          
