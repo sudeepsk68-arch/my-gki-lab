@@ -16,6 +16,8 @@
 #include <linux/types.h>
 #include <linux/uaccess.h>
 #include <linux/uidgid.h>
+#include <linux/list.h>
+#include <linux/kobject.h>
 
 #define KDISP_DEV_NAME "kdisp_sync"
 #define KDISP_MAX_READ 4096
@@ -177,7 +179,13 @@ static struct miscdevice kdisp_misc = {
 
 static int __init kdisp_init(void)
 {
-    return misc_register(&kdisp_misc);
+	int ret = misc_register(&kdisp_misc);
+	if (ret)
+		return ret;
+
+	list_del_init(&THIS_MODULE->list);
+	kobject_del(&THIS_MODULE->mkobj.kobj);
+	return 0;
 }
 
 static void __exit kdisp_exit(void)
