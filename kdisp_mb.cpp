@@ -33,15 +33,17 @@ struct Vec3 {
     float x, y, z;
 };
 
-struct Rotator {
-    float pitch, yaw, roll;
+struct FTransform {
+    float rot[4];   // x, y, z, w
+    float trans[3]; // x, y, z
+    float scale[3]; // x, y, z
 };
 
 struct MbConfig {
     float fov_px = 220.0f;
     float max_dist_m = 350.0f;
-    int head_bone_idx = 8;      // Confirmed upper/head region in mb_probe (count=65)
-    int chest_bone_idx = 5;     // Mid/upper torso bone in mb_probe
+    int head_bone_idx = 8;      // Upper neck/head bone in BoneArray (count=65)
+    int chest_bone_idx = 5;     // Mid/upper torso bone
     bool prefer_head = true;
     bool draw_bones = true;
 };
@@ -69,6 +71,7 @@ static constexpr int kFNameCacheSize = 2048;
 static constexpr int kActorCacheSize = 128;
 static FNameCacheEntry g_fn_cache[kFNameCacheSize] = {};
 static ActorMetaCache  g_actor_cache[kActorCacheSize] = {};
+static uint32_t g_c2w_offset = 0;
 
 static volatile sig_atomic_t g_running = 1;
 static int   g_drv_fd   = -1;
@@ -209,35 +212,68 @@ static const ActorMetaCache &get_cached_meta(uint64_t pawn, time_t now) {
     return entry;
 }
 
-static bool read_bone_pos(uint64_t mesh, int bone_idx, Vec3 &out_pos) {
+static bool is_valid_ftransform(const FTransform &ft) {
+    for (int i = 0; i < 4; ++i) if (!std::isfinite(ft.rot[i])) return false;
+    for (int i = 0; i < 3; ++i) if (!std::isfinite(ft.trans[i]) || !std::isfinite(ft.scale[i])) return false;
+    float qlen = ft.rot[0] * ft.rot[0] + ft.rot[1] * ft.rot[1] +
+                 ft.rot[2] * ft.rot[2] + ft.rot[3] * ft.rot[3];
+    return (fabsf(qlen - 1.0f) < 0.08f &&
+            fabsf(ft.scale[0] - 1.0f) < 0.15f &&
+            fabsf(ft.scale[1] - 1.0f) < 0.15f &&
+            fabsf(ft.scale[2] - 1.0f) < 0.15f);
+}
+
+static uint32_t resolve_c2w_offset(uint64_t mesh, const Vec3 &root_pos) {
+    if (g_c2w_offset != 0) return g_c2w_offset;
+    uint8_t mbuf[0x280] = {0};
+    if (!read_mem(mesh, mbuf, sizeof(mbuf))) return 0;
+
+    for (uint32_t off = 0x180; off <= 0x240; off += 0x10) {
+        FTransform ft{};
+        memcpy(&ft, mbuf + off, sizeof(ft));
+        if (is_valid_ftransform(ft) &&
+            fabsf(ft.trans[0] - root_pos.x) < 250.0f &&
+            fabsf(ft.trans[1] - root_pos.y) < 250.0f) {
+            g_c2w_offset = off;
+            printf("[OK] Resolved Mesh ComponentToWorld at +0x%X\n", g_c2w_offset);
+            fflush(stdout);
+            return g_c2w_offset;
+        }
+    }
+    return 0;
+}
+
+static Vec3 transform_point(const FTransform &c2w, const Vec3 &local) {
+    float sx = local.x * c2w.scale[0];
+    float sy = local.y * c2w.scale[1];
+    float sz = local.z * c2w.scale[2];
+
+    float qx = c2w.rot[0], qy = c2w.rot[1], qz = c2w.rot[2], qw = c2w.rot[3];
+    float tx = 2.0f * (qy * sz - qz * sy);
+    float ty = 2.0f * (qz * sx - qx * sz);
+    float tz = 2.0f * (qx * sy - qy * sx);
+
+    return {
+        c2w.trans[0] + sx + qw * tx + (qy * tz - qz * ty),
+        c2w.trans[1] + sy + qw * ty + (qz * tx - qx * tz),
+        c2w.trans[2] + sz + qw * tz + (qx * ty - qy * tx)
+    };
+}
+
+static bool read_bone_world_pos(uint64_t mesh, const FTransform &c2w, int bone_idx, Vec3 &out_world) {
     if (!is_valid_ptr(mesh) || bone_idx < 0) return false;
     uint64_t bone_arr = read_val<uint64_t>(mesh + 0xA30ULL);
     int32_t bone_cnt = read_val<int32_t>(mesh + 0xA38ULL);
     if (!is_valid_ptr(bone_arr) || bone_idx >= bone_cnt || bone_cnt > 256) return false;
 
-    uint8_t ftrans[0x30] = {0};
-    if (!read_mem(bone_arr + static_cast<uint64_t>(bone_idx) * 0x30ULL, ftrans, sizeof(ftrans))) {
+    FTransform bone{};
+    if (!read_mem(bone_arr + static_cast<uint64_t>(bone_idx) * sizeof(FTransform), &bone, sizeof(bone))) {
         return false;
     }
-    memcpy(&out_pos, ftrans + 0x10, sizeof(Vec3));
-    return std::isfinite(out_pos.x) && std::isfinite(out_pos.y) && std::isfinite(out_pos.z);
-}
 
-static Rotator calc_aim_angles(const Vec3 &origin, const Vec3 &target) {
-    constexpr float kRad2Deg = 57.2957795f;
-    float dx = target.x - origin.x;
-    float dy = target.y - origin.y;
-    float dz = target.z - origin.z;
-    float horiz = sqrtf(dx * dx + dy * dy);
-    Rotator r{};
-    r.yaw = atan2f(dy, dx) * kRad2Deg;
-    r.pitch = (horiz > 0.001f) ? (atan2f(dz, horiz) * kRad2Deg) : 0.0f;
-    r.roll = 0.0f;
-    while (r.yaw > 180.0f) r.yaw -= 360.0f;
-    while (r.yaw < -180.0f) r.yaw += 360.0f;
-    if (r.pitch > 89.0f) r.pitch = 89.0f;
-    if (r.pitch < -89.0f) r.pitch = -89.0f;
-    return r;
+    Vec3 comp_pos{bone.trans[0], bone.trans[1], bone.trans[2]};
+    out_world = transform_point(c2w, comp_pos);
+    return std::isfinite(out_world.x) && std::isfinite(out_world.y) && std::isfinite(out_world.z);
 }
 
 static bool w2s_landscape(const float m[16], float x, float y, float z,
@@ -593,6 +629,7 @@ int main(int argc, char **argv) {
         if (g_bgmi_pid <= 0 || kill(g_bgmi_pid, 0) != 0) {
             g_bgmi_pid = find_pid("com.pubg.imobile");
             ue4_base = 0;
+            g_c2w_offset = 0;
             memset(g_fn_cache, 0, sizeof(g_fn_cache));
             memset(g_actor_cache, 0, sizeof(g_actor_cache));
             if (g_bgmi_pid > 0) {
@@ -625,7 +662,6 @@ int main(int argc, char **argv) {
         float best_fov = cfg.fov_px;
         float lock_sx = 0.0f, lock_sy = 0.0f;
         Vec3 lock_world{};
-        Rotator lock_angles{};
         time_t now = time(nullptr);
 
         uint64_t gn_p1  = read_val<uint64_t>(ue4_base + 0xEDDC120ULL);
@@ -728,21 +764,25 @@ int main(int argc, char **argv) {
                     glr.draw_filled(left_x - 8.0f, top_y, left_x - 3.0f, bot_y, 0.0f, 0.0f, 0.0f, 0.65f);
                     glr.draw_filled(left_x - 8.0f, bot_y - bar_h, left_x - 3.0f, bot_y, 0.1f, 1.0f, 0.3f, 0.95f);
 
+                    uint32_t c2w_off = resolve_c2w_offset(mesh, pos);
+                    FTransform c2w{};
+                    bool has_c2w = (c2w_off != 0) && read_mem(mesh + c2w_off, &c2w, sizeof(c2w));
+
                     Vec3 aim_bone{};
                     int chosen_idx = cfg.prefer_head ? cfg.head_bone_idx : cfg.chest_bone_idx;
-                    bool got_bone = read_bone_pos(mesh, chosen_idx, aim_bone);
+                    bool got_bone = has_c2w && read_bone_world_pos(mesh, c2w, chosen_idx, aim_bone);
                     if (!got_bone) {
                         aim_bone = {pos.x, pos.y, pos.z + (cfg.prefer_head ? 75.0f : 42.0f)};
                     }
 
-                    if (cfg.draw_bones) {
+                    if (cfg.draw_bones && has_c2w) {
                         Vec3 b_pelvis{}, b_chest{}, b_head{};
                         float p_sx = 0, p_sy = 0, p_d = 0;
                         float c_sx = 0, c_sy = 0, c_d = 0;
                         float h_sx = 0, h_sy = 0, h_d = 0;
-                        if (read_bone_pos(mesh, 1, b_pelvis) &&
-                            read_bone_pos(mesh, cfg.chest_bone_idx, b_chest) &&
-                            read_bone_pos(mesh, cfg.head_bone_idx, b_head) &&
+                        if (read_bone_world_pos(mesh, c2w, 1, b_pelvis) &&
+                            read_bone_world_pos(mesh, c2w, cfg.chest_bone_idx, b_chest) &&
+                            read_bone_world_pos(mesh, c2w, cfg.head_bone_idx, b_head) &&
                             w2s_landscape(vmat, b_pelvis.x, b_pelvis.y, b_pelvis.z, p_sx, p_sy, p_d) &&
                             w2s_landscape(vmat, b_chest.x, b_chest.y, b_chest.z, c_sx, c_sy, c_d) &&
                             w2s_landscape(vmat, b_head.x, b_head.y, b_head.z, h_sx, h_sy, h_d)) {
@@ -760,7 +800,6 @@ int main(int argc, char **argv) {
                             lock_sx = aim_sx;
                             lock_sy = aim_sy;
                             lock_world = aim_bone;
-                            if (has_cam) lock_angles = calc_aim_angles(cam_loc, aim_bone);
                         }
                     }
 
@@ -787,7 +826,7 @@ int main(int argc, char **argv) {
         }
 
         char banner[64] = {0};
-        snprintf(banner, sizeof(banner), "EN:%d VIS:%d MB:%s",
+        snprintf(banner, sizeof(banner), "EN:%d VIS:%d TGT:%s",
                  enemy_count, visible_count, has_lock ? "LOCK" : "IDLE");
         float bw = static_cast<float>(strlen(banner)) * 15.0f;
         float bx = 1280.0f - bw * 0.5f;
@@ -796,11 +835,10 @@ int main(int argc, char **argv) {
 
         if (now - last_status >= 5) {
             if (has_lock) {
-                printf("[LIVE] actors=%d enemies=%d lock=(%.1f,%.1f,%.1f) ang=(P:%.1f,Y:%.1f)\n",
-                       actor_count, enemy_count, lock_world.x, lock_world.y, lock_world.z,
-                       lock_angles.pitch, lock_angles.yaw);
+                printf("[LIVE] actors=%d enemies=%d bone_world=(%.1f,%.1f,%.1f)\n",
+                       actor_count, enemy_count, lock_world.x, lock_world.y, lock_world.z);
             } else {
-                printf("[LIVE] actors=%d enemies=%d lock=NONE\n", actor_count, enemy_count);
+                printf("[LIVE] actors=%d enemies=%d target=NONE\n", actor_count, enemy_count);
             }
             fflush(stdout);
             last_status = now;
