@@ -40,7 +40,7 @@ struct FTransform {
 
 struct VizConfig {
     float max_dist_m    = 350.0f;
-    float radar_range_m = 120.0f;
+    float radar_range_m = 60.0f;
     bool draw_boxes     = true;
     bool full_box       = false;
     bool draw_bones     = true;
@@ -51,7 +51,6 @@ struct VizConfig {
     bool draw_labels    = true;
 };
 
-// Populate with your test application's UE4 offsets or pass via --gnames / --gworld / --vmatrix
 struct EngineOffsets {
     uint64_t gnames_ptr      = 0x0;
     uint64_t gnames_arr_off  = 0x110;
@@ -73,15 +72,26 @@ struct EngineOffsets {
     uint64_t last_render_off = 0x48C;
     uint64_t health_off      = 0xE70;
     uint64_t team_off        = 0x938;
+    uint64_t team_alt_off    = 0x9A8;
+    uint64_t name_ptr_off    = 0x960;
+    uint64_t name_alt1_off   = 0x950;
+    uint64_t name_alt2_off   = 0x978;
     uint64_t ack_pawn_off    = 0x4B8;
     uint64_t cam_mgr_off     = 0x548;
     uint64_t cam_loc_off     = 0x530;
     uint64_t cam_rot_off     = 0x53C;
 };
 
-enum FNameTag : uint8_t { FN_UNKNOWN = 0, FN_IGNORE = 1, FN_PAWN = 2, FN_PC = 3 };
-struct FNameCacheEntry { uint32_t id; uint8_t tag; };
-struct ActorMetaCache { uint64_t pawn; int32_t team_id; char name[36]; time_t updated_at; };
+enum EntityKind : uint8_t {
+    ENT_NONE   = 0,
+    ENT_IGNORE = 1,
+    ENT_PC     = 2,
+    ENT_PLAYER = 3,
+    ENT_BOT    = 4
+};
+
+struct FNameCacheEntry { uint32_t id; uint8_t kind; };
+struct ActorMetaCache  { uint64_t pawn; int32_t team_id; char name[40]; time_t updated_at; };
 
 static constexpr int kFNameCacheSize = 2048;
 static constexpr int kActorCacheSize = 128;
@@ -154,31 +164,108 @@ static bool read_fname(uint64_t gnames_arr, uint32_t id, char *out, size_t max_l
 }
 
 static uint8_t classify_actor_id(uint64_t gnames_arr, uint32_t id) {
-    if (id == 0 || id > 2000000) return FN_IGNORE;
+    if (id == 0 || id > 2000000) return ENT_IGNORE;
     uint32_t slot = id % kFNameCacheSize;
-    if (g_fn_cache[slot].id == id && g_fn_cache[slot].tag != FN_UNKNOWN) {
-        return g_fn_cache[slot].tag;
+    if (g_fn_cache[slot].id == id && g_fn_cache[slot].kind != ENT_NONE) {
+        return g_fn_cache[slot].kind;
     }
+
     char n[96];
-    uint8_t tag = FN_IGNORE;
+    uint8_t kind = ENT_IGNORE;
     if (read_fname(gnames_arr, id, n, sizeof(n))) {
         if (strstr(n, "PlayerController") != nullptr) {
-            tag = FN_PC;
+            kind = ENT_PC;
         } else if (!strstr(n, "Mgr") && !strstr(n, "Manager") && !strstr(n, "Component") &&
                    !strstr(n, "Controller") && !strstr(n, "State") && !strstr(n, "Mode") &&
                    !strstr(n, "HUD") && !strstr(n, "Spawner") && !strstr(n, "Proxy") &&
-                   !strstr(n, "Data") && !strstr(n, "Camera") && !strstr(n, "Anim")) {
-            if (strstr(n, "Character") || strstr(n, "Pawn") || strstr(n, "AI")) {
-                tag = FN_PAWN;
+                   !strstr(n, "Data") && !strstr(n, "Camera") && !strstr(n, "Anim") &&
+                   !strstr(n, "Bullet") && !strstr(n, "Vehicle") && !strstr(n, "Weapon")) {
+            if (strstr(n, "TrainingAI") || strstr(n, "AICharacter") || strstr(n, "BotPawn")) {
+                kind = ENT_BOT;
+            } else if (strstr(n, "BP_PlayerPawn") || strstr(n, "STExtraPlayer") ||
+                       strstr(n, "PlayerCharacter") || strstr(n, "Pawn")) {
+                kind = ENT_PLAYER;
             }
         }
     }
+
     g_fn_cache[slot].id = id;
-    g_fn_cache[slot].tag = tag;
-    return tag;
+    g_fn_cache[slot].kind = kind;
+    return kind;
 }
 
-static const ActorMetaCache &get_cached_meta(uint64_t pawn, uint64_t team_off, time_t now) {
+static int32_t read_team_id_any(uint64_t pawn, const EngineOffsets &off) {
+    int32_t tid = read_val<int32_t>(pawn + off.team_off);
+    if (tid > 0 && tid < 10000) return tid;
+    int32_t alt = read_val<int32_t>(pawn + off.team_alt_off);
+    if (alt > 0 && alt < 10000) return alt;
+    return 0;
+}
+
+static bool try_read_fstring(uint64_t base_addr, char *out, size_t max_len) {
+    struct FStrHeader {
+        uint64_t data;
+        int32_t count;
+        int32_t max_count;
+    } hdr{};
+
+    if (!read_mem(base_addr, &hdr, sizeof(hdr))) return false;
+    if (!is_valid_ptr(hdr.data) || hdr.count < 2 || hdr.count > 36 ||
+        hdr.max_count < hdr.count || hdr.max_count > 128) {
+        return false;
+    }
+
+    uint16_t wbuf[37] = {0};
+    if (!read_mem(hdr.data, wbuf, static_cast<uint32_t>(hdr.count * 2))) return false;
+
+    // Decode UTF-16LE FString
+    size_t pos = 0;
+    int valid_chars = 0;
+    for (int i = 0; i < hdr.count && pos + 1 < max_len; ++i) {
+        uint16_t ch = wbuf[i];
+        if (ch == 0) break;
+        if (ch >= 32 && ch <= 126) {
+            out[pos++] = static_cast<char>(ch);
+            ++valid_chars;
+        }
+    }
+    out[pos] = '\0';
+    if (valid_chars >= 2) return true;
+
+    // Fallback: decode single-byte ASCII/UTF-8 FString
+    const auto *cbuf = reinterpret_cast<const uint8_t *>(wbuf);
+    pos = 0;
+    valid_chars = 0;
+    for (int i = 0; i < hdr.count && pos + 1 < max_len; ++i) {
+        uint8_t ch = cbuf[i];
+        if (ch == 0) break;
+        if (ch >= 32 && ch <= 126) {
+            out[pos++] = static_cast<char>(ch);
+            ++valid_chars;
+        }
+    }
+    out[pos] = '\0';
+    return (valid_chars >= 2);
+}
+
+static void read_entity_label(uint64_t pawn, uint8_t kind, const EngineOffsets &off, char *out, size_t max_len) {
+    const uint64_t candidates[] = {off.name_ptr_off, off.name_alt1_off, off.name_alt2_off};
+    for (uint64_t noff : candidates) {
+        if (noff != 0 && try_read_fstring(pawn + noff, out, max_len)) {
+            return;
+        }
+    }
+
+    if (kind == ENT_BOT) {
+        strncpy(out, "BOT", max_len - 1);
+    } else {
+        snprintf(out, max_len, "PLAYER_%03llX",
+                 static_cast<unsigned long long>(clean_ptr(pawn) & 0xFFFULL));
+    }
+    out[max_len - 1] = '\0';
+}
+
+static const ActorMetaCache &get_cached_meta(uint64_t pawn, uint8_t kind, const EngineOffsets &off, time_t now) {
     int slot = -1, oldest = 0;
     for (int i = 0; i < kActorCacheSize; ++i) {
         if (g_actor_cache[i].pawn == pawn) { slot = i; break; }
@@ -189,10 +276,8 @@ static const ActorMetaCache &get_cached_meta(uint64_t pawn, uint64_t team_off, t
     ActorMetaCache &e = g_actor_cache[slot];
     if (e.pawn != pawn || (now - e.updated_at) >= 1) {
         e.pawn = pawn;
-        int32_t tid = read_val<int32_t>(pawn + team_off);
-        e.team_id = (tid > 0 && tid < 10000) ? tid : 0;
-        snprintf(e.name, sizeof(e.name), "ENT_%04llX",
-                 static_cast<unsigned long long>(clean_ptr(pawn) & 0xFFFFULL));
+        e.team_id = read_team_id_any(pawn, off);
+        read_entity_label(pawn, kind, off, e.name, sizeof(e.name));
         e.updated_at = now;
     }
     return e;
@@ -220,8 +305,6 @@ static uint32_t resolve_c2w_offset(uint64_t mesh, const Vec3 &root_pos) {
             fabsf(ft.trans[0] - root_pos.x) < 250.0f &&
             fabsf(ft.trans[1] - root_pos.y) < 250.0f) {
             g_c2w_offset = off;
-            printf("[OK] ComponentToWorld resolved at Mesh+0x%X\n", g_c2w_offset);
-            fflush(stdout);
             return g_c2w_offset;
         }
     }
@@ -630,8 +713,7 @@ int main(int argc, char **argv) {
     if (!glr.init(sw, sh)) { printf("[ERR] GLES2 init failed\n"); close(g_drv_fd); return 1; }
 
     uint64_t mod_base = 0;
-    time_t last_log = 0, fps_timer = time(nullptr);
-    int frame_counter = 0, current_fps = 0;
+    time_t last_log = 0;
 
     while (g_running) {
         if (g_tgt_pid <= 0 || kill(g_tgt_pid, 0) != 0) {
@@ -657,23 +739,19 @@ int main(int argc, char **argv) {
         glClear(GL_COLOR_BUFFER_BIT);
         glr.begin_frame();
 
-        constexpr float kRadarX = 140.0f, kRadarY = 140.0f, kRadarR = 100.0f;
+        float radar_x = half_w - 220.0f;
+        float radar_y = half_h - 140.0f;
+        constexpr float kRadarR = 78.0f;
         if (cfg.draw_radar) {
-            glr.draw_circle(kRadarX, kRadarY, kRadarR, 0.35f, 0.85f, 1.0f, 0.65f);
-            glr.draw_circle(kRadarX, kRadarY, kRadarR * 0.5f, 0.35f, 0.85f, 1.0f, 0.30f);
-            glr.draw_line(kRadarX - kRadarR, kRadarY, kRadarX + kRadarR, kRadarY, 0.35f, 0.85f, 1.0f, 0.25f);
-            glr.draw_line(kRadarX, kRadarY - kRadarR, kRadarX, kRadarY + kRadarR, 0.35f, 0.85f, 1.0f, 0.25f);
-            glr.draw_filled(kRadarX - 3.0f, kRadarY - 3.0f, kRadarX + 3.0f, kRadarY + 3.0f, 1.0f, 1.0f, 1.0f, 0.95f);
+            glr.draw_circle(radar_x, radar_y, kRadarR, 0.35f, 0.85f, 1.0f, 0.70f);
+            glr.draw_circle(radar_x, radar_y, kRadarR * 0.5f, 0.35f, 0.85f, 1.0f, 0.30f);
+            glr.draw_line(radar_x - kRadarR, radar_y, radar_x + kRadarR, radar_y, 0.35f, 0.85f, 1.0f, 0.25f);
+            glr.draw_line(radar_x, radar_y - kRadarR, radar_x, radar_y + kRadarR, 0.35f, 0.85f, 1.0f, 0.25f);
+            glr.draw_filled(radar_x - 3.0f, radar_y - 3.0f, radar_x + 3.0f, radar_y + 3.0f, 1.0f, 1.0f, 1.0f, 0.95f);
         }
 
-        int entity_count = 0, visible_count = 0, actor_count = 0;
+        int enemy_count = 0, bot_count = 0, actor_count = 0;
         time_t now = time(nullptr);
-        ++frame_counter;
-        if (now - fps_timer >= 1) {
-            current_fps = frame_counter;
-            frame_counter = 0;
-            fps_timer = now;
-        }
 
         bool ready = (g_tgt_pid > 0 && mod_base != 0 &&
                       off.gnames_ptr != 0 && off.gworld_ptr != 0 && off.vmatrix_ptr != 0);
@@ -702,7 +780,7 @@ int main(int argc, char **argv) {
                     uint64_t act = clean_ptr(read_val<uint64_t>(actors + static_cast<uint64_t>(i) * 8ULL));
                     if (!is_valid_ptr(act)) continue;
                     uint32_t fid = read_val<uint32_t>(act + off.fname_id_off);
-                    if (classify_actor_id(gnames, fid) == FN_PC) {
+                    if (classify_actor_id(gnames, fid) == ENT_PC) {
                         local_pawn = clean_ptr(read_val<uint64_t>(act + off.ack_pawn_off));
                         uint64_t cam_mgr = read_val<uint64_t>(act + off.cam_mgr_off);
                         if (is_valid_ptr(cam_mgr)) {
@@ -713,7 +791,7 @@ int main(int argc, char **argv) {
                     }
                 }
 
-                int32_t local_team = is_valid_ptr(local_pawn) ? read_val<int32_t>(local_pawn + off.team_off) : 0;
+                int32_t local_team = is_valid_ptr(local_pawn) ? read_team_id_any(local_pawn, off) : 0;
 
                 if (has_vmat) {
                     for (int i = 0; i < actor_count; ++i) {
@@ -721,7 +799,8 @@ int main(int argc, char **argv) {
                         if (!is_valid_ptr(act) || act == local_pawn) continue;
 
                         uint32_t fid = read_val<uint32_t>(act + off.fname_id_off);
-                        if (classify_actor_id(gnames, fid) != FN_PAWN) continue;
+                        uint8_t kind = classify_actor_id(gnames, fid);
+                        if (kind != ENT_PLAYER && kind != ENT_BOT) continue;
 
                         uint64_t mesh = read_val<uint64_t>(act + off.mesh_off);
                         if (!is_valid_ptr(mesh)) continue;
@@ -729,8 +808,8 @@ int main(int argc, char **argv) {
                         float hp = read_val<float>(act + off.health_off);
                         if (hp <= 0.0f || hp > 250.0f) continue;
 
-                        const ActorMetaCache &meta = get_cached_meta(act, off.team_off, now);
-                        if (local_team > 0 && meta.team_id == local_team) continue;
+                        const ActorMetaCache &meta = get_cached_meta(act, kind, off, now);
+                        if (local_team > 0 && meta.team_id > 0 && meta.team_id == local_team) continue;
 
                         uint64_t root = read_val<uint64_t>(act + off.root_comp_off);
                         if (!is_valid_ptr(root)) continue;
@@ -741,22 +820,24 @@ int main(int argc, char **argv) {
                         float dist_m = has_cam ? (sqrtf(dx * dx + dy * dy + dz * dz) / 100.0f) : 0.0f;
                         if (has_cam && dist_m > cfg.max_dist_m) continue;
 
-                        ++entity_count;
+                        if (kind == ENT_BOT) ++bot_count;
+                        else ++enemy_count;
+
                         float last_submit = read_val<float>(mesh + off.last_submit_off);
                         float last_render = read_val<float>(mesh + off.last_render_off);
                         bool is_vis = (last_render > 0.0f) && (fabsf(last_submit - last_render) < 0.06f);
-                        if (is_vis) ++visible_count;
 
+                        // Green when visible (outside cover), Red when occluded (under cover)
                         float cr = is_vis ? 0.15f : 1.0f;
-                        float cg = is_vis ? 1.0f  : 0.25f;
-                        float cb = is_vis ? 0.35f : 0.25f;
+                        float cg = is_vis ? 1.0f  : 0.22f;
+                        float cb = is_vis ? 0.35f : 0.22f;
 
                         if (cfg.draw_radar && has_cam && dist_m <= cfg.radar_range_m) {
                             float yaw_rad = cam_rot.yaw * 0.01745329f;
                             float rel_x = (dx * sinf(yaw_rad) - dy * cosf(yaw_rad)) / 100.0f;
                             float rel_y = (dx * cosf(yaw_rad) + dy * sinf(yaw_rad)) / 100.0f;
-                            float rx = kRadarX + (rel_x / cfg.radar_range_m) * (kRadarR - 6.0f);
-                            float ry = kRadarY - (rel_y / cfg.radar_range_m) * (kRadarR - 6.0f);
+                            float rx = radar_x + (rel_x / cfg.radar_range_m) * (kRadarR - 5.0f);
+                            float ry = radar_y - (rel_y / cfg.radar_range_m) * (kRadarR - 5.0f);
                             glr.draw_filled(rx - 3.5f, ry - 3.5f, rx + 3.5f, ry + 3.5f, cr, cg, cb, 0.95f);
                         }
 
@@ -815,9 +896,12 @@ int main(int argc, char **argv) {
                         }
 
                         if (cfg.draw_labels) {
-                            char hdr[64] = {0};
-                            if (meta.team_id > 0) snprintf(hdr, sizeof(hdr), "[%d] %s", meta.team_id, meta.name);
-                            else snprintf(hdr, sizeof(hdr), "%s", meta.name);
+                            char hdr[68] = {0};
+                            if (meta.team_id > 0) {
+                                snprintf(hdr, sizeof(hdr), "[%d] %s", meta.team_id, meta.name);
+                            } else {
+                                snprintf(hdr, sizeof(hdr), "%s", meta.name);
+                            }
                             float hw = static_cast<float>(strlen(hdr)) * 12.0f;
                             float hx = head_x - hw * 0.5f;
                             glr.draw_filled(hx - 4.0f, top_y - 22.0f, hx + hw + 4.0f, top_y - 4.0f, 0.05f, 0.05f, 0.08f, 0.72f);
@@ -836,16 +920,16 @@ int main(int argc, char **argv) {
 
         const char *state_tag = (g_tgt_pid <= 0) ? "WAIT_PID" : (!ready ? "NO_OFFSETS" : "ACTIVE");
         char banner[72] = {0};
-        snprintf(banner, sizeof(banner), "ENT:%d VIS:%d FPS:%d [%s]",
-                 entity_count, visible_count, current_fps, state_tag);
+        snprintf(banner, sizeof(banner), "ENEMIES:%d  BOTS:%d  [%s]",
+                 enemy_count, bot_count, state_tag);
         float bw = static_cast<float>(strlen(banner)) * 14.0f;
         float bx = half_w - bw * 0.5f;
         glr.draw_filled(bx - 14.0f, 12.0f, bx + bw + 14.0f, 42.0f, 0.06f, 0.07f, 0.10f, 0.80f);
-        glr.draw_text(bx, 18.0f, 2.3f, banner, 1.0f, 0.30f, 0.30f, 0.98f);
+        glr.draw_text(bx, 18.0f, 2.4f, banner, 1.0f, 0.30f, 0.30f, 0.98f);
 
         if (now - last_log >= 5) {
-            printf("[STATUS] state=%s pid=%d actors=%d entities=%d vis=%d fps=%d\n",
-                   state_tag, g_tgt_pid, actor_count, entity_count, visible_count, current_fps);
+            printf("[STATUS] state=%s pid=%d actors=%d enemies=%d bots=%d\n",
+                   state_tag, g_tgt_pid, actor_count, enemy_count, bot_count);
             fflush(stdout);
             last_log = now;
         }
