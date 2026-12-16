@@ -134,7 +134,6 @@ static bool w2s_landscape(const float m[16], float x, float y, float z,
     return (sx >= -400.0f && sx <= 2960.0f && sy >= -400.0f && sy <= 2000.0f);
 }
 
-// Compact 5x7 bitmap glyph table (7 rows of 5-bit masks per char)
 static const uint8_t *get_glyph_5x7(char c) {
     c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
     static const uint8_t kSpace[7] = {0,0,0,0,0,0,0};
@@ -472,42 +471,31 @@ int main() {
                         if (!is_valid_ptr(root)) continue;
                         float pos[3] = {0};
                         if (!read_mem(root + 0x128ULL, pos, sizeof(pos))) continue;
+
                         float dist_m = 0.0f;
-if (has_cam) {
-    float dx = pos[0] - cam_loc[0];
-    float dy = pos[1] - cam_loc[1];
-    float dz = pos[2] - cam_loc[2];
-    dist_m = sqrtf(dx * dx + dy * dy + dz * dz) / 100.0f;
-    if (dist_m > 400.0f) continue;
-}
-
-// Count all nearby enemies in 360 degrees before WorldToScreen culling
-++enemy_count;
-
-float last_submit = read_val<float>(mesh + 0x484ULL);
-float last_render = read_val<float>(mesh + 0x48CULL);
-bool is_vis = (last_render > 0.0f) && (fabsf(last_submit - last_render) < 0.06f);
-if (is_vis) ++visible_count;
-
-float foot_x = 0.0f, foot_y = 0.0f, foot_depth = 0.0f;
-float head_x = 0.0f, head_y = 0.0f, head_depth = 0.0f;
-if (!w2s_landscape(vmat, pos[0], pos[1], pos[2] - 88.0f, foot_x, foot_y, foot_depth)) continue;
-if (!w2s_landscape(vmat, pos[0], pos[1], pos[2] + 92.0f, head_x, head_y, head_depth)) continue;
-if (foot_depth < 40.0f) continue;
-if (!has_cam) dist_m = foot_depth / 100.0f;
-
-                        // Visibility check via Mesh +0x484 (LastSubmitTime) vs +0x48C (LastRenderTimeOnScreen)
-                        float last_submit = read_val<float>(mesh + 0x484ULL);
-                        float last_render = read_val<float>(mesh + 0x48CULL);
-                        bool is_vis = (last_render > 0.0f) && (fabsf(last_submit - last_render) < 0.06f);
-
-                        float dist_m = foot_depth / 100.0f;
                         if (has_cam) {
                             float dx = pos[0] - cam_loc[0];
                             float dy = pos[1] - cam_loc[1];
                             float dz = pos[2] - cam_loc[2];
                             dist_m = sqrtf(dx * dx + dy * dy + dz * dz) / 100.0f;
+                            if (dist_m > 400.0f) continue;
                         }
+
+                        // Count all nearby enemies in 360 degrees before WorldToScreen culling
+                        ++enemy_count;
+
+                        // Visibility check via Mesh +0x484 (LastSubmitTime) vs +0x48C (LastRenderTimeOnScreen)
+                        float last_submit = read_val<float>(mesh + 0x484ULL);
+                        float last_render = read_val<float>(mesh + 0x48CULL);
+                        bool is_vis = (last_render > 0.0f) && (fabsf(last_submit - last_render) < 0.06f);
+                        if (is_vis) ++visible_count;
+
+                        float foot_x = 0.0f, foot_y = 0.0f, foot_depth = 0.0f;
+                        float head_x = 0.0f, head_y = 0.0f, head_depth = 0.0f;
+                        if (!w2s_landscape(vmat, pos[0], pos[1], pos[2] - 88.0f, foot_x, foot_y, foot_depth)) continue;
+                        if (!w2s_landscape(vmat, pos[0], pos[1], pos[2] + 92.0f, head_x, head_y, head_depth)) continue;
+                        if (foot_depth < 40.0f) continue;
+                        if (!has_cam) dist_m = foot_depth / 100.0f;
 
                         float box_h = fabsf(foot_y - head_y);
                         if (box_h < 6.0f || box_h > 1400.0f) continue;
@@ -547,9 +535,6 @@ if (!has_cam) dist_m = foot_depth / 100.0f;
                         snprintf(dist_txt, sizeof(dist_txt), "%dM", static_cast<int>(dist_m + 0.5f));
                         float d_w = static_cast<float>(strlen(dist_txt)) * 12.0f;
                         glr.draw_text(head_x - d_w * 0.5f, bot_y + 5.0f, 2.0f, dist_txt, 1.0f, 0.9f, 0.25f, 0.98f);
-
-                        ++enemy_count;
-                        if (is_vis) ++visible_count;
                     }
                 }
             }
