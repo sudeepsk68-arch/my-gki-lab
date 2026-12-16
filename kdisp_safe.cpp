@@ -241,9 +241,21 @@ static const uint8_t *get_glyph_5x7(char c) {
     return kQMark;
 }
 
+struct BatchVert {
+    float x, y;
+    float r, g, b, a;
+};
+
 struct GlRenderer {
     GLuint prog = 0;
     GLint loc_pos = -1, loc_col = -1;
+
+    static constexpr int kMaxTriVerts  = 16384;
+    static constexpr int kMaxLineVerts = 4096;
+    BatchVert tri_buf[kMaxTriVerts];
+    BatchVert line_buf[kMaxLineVerts];
+    int tri_count  = 0;
+    int line_count = 0;
 
     static GLuint compile_shader(GLenum type, const char *src) {
         GLuint sh = glCreateShader(type);
@@ -257,11 +269,15 @@ struct GlRenderer {
 
     bool init(int w, int h) {
         const char *vs =
-            "attribute vec2 aPos;\nuniform vec2 uScale;\n"
-            "void main(){ gl_Position = vec4(aPos.x*uScale.x-1.0, 1.0-aPos.y*uScale.y, 0.0, 1.0); }\n";
+            "attribute vec2 aPos;\n"
+            "attribute vec4 aCol;\n"
+            "uniform vec2 uScale;\n"
+            "varying vec4 vCol;\n"
+            "void main(){ vCol = aCol; gl_Position = vec4(aPos.x*uScale.x-1.0, 1.0-aPos.y*uScale.y, 0.0, 1.0); }\n";
         const char *fs =
-            "precision mediump float;\nuniform vec4 uColor;\n"
-            "void main(){ gl_FragColor = uColor; }\n";
+            "precision mediump float;\n"
+            "varying vec4 vCol;\n"
+            "void main(){ gl_FragColor = vCol; }\n";
         GLuint v = compile_shader(GL_VERTEX_SHADER, vs);
         GLuint f = compile_shader(GL_FRAGMENT_SHADER, fs);
         if (!v || !f) return false;
@@ -272,8 +288,9 @@ struct GlRenderer {
         glGetProgramiv(prog, GL_LINK_STATUS, &linked);
         if (!linked) return false;
         loc_pos = glGetAttribLocation(prog, "aPos");
-        loc_col = glGetUniformLocation(prog, "uColor");
+        loc_col = glGetAttribLocation(prog, "aCol");
         GLint loc_scale = glGetUniformLocation(prog, "uScale");
+        if (loc_pos < 0 || loc_col < 0) return false;
         glUseProgram(prog);
         glUniform2f(loc_scale, 2.0f / static_cast<float>(w), 2.0f / static_cast<float>(h));
         glDisable(GL_SCISSOR_TEST); glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE);
@@ -282,36 +299,38 @@ struct GlRenderer {
         return true;
     }
 
-    void draw_verts(const float *xy, int count, GLenum mode, float r, float g, float b, float a) {
-        if (!prog || count <= 0) return;
-        glUseProgram(prog);
-        glUniform4f(loc_col, r, g, b, a);
-        glVertexAttribPointer(loc_pos, 2, GL_FLOAT, GL_FALSE, 0, xy);
-        glEnableVertexAttribArray(loc_pos);
-        glDrawArrays(mode, 0, count);
-        glDisableVertexAttribArray(loc_pos);
+    void begin_frame() {
+        tri_count = 0;
+        line_count = 0;
     }
 
-    void draw_corners(float x0, float y0, float x1, float y1, float r, float g, float b, float a) {
-        float cw = (x1 - x0) * 0.26f;
-        float ch = (y1 - y0) * 0.20f;
-        float segs[32] = {
-            x0, y0, x0 + cw, y0,   x0, y0, x0, y0 + ch,
-            x1, y0, x1 - cw, y0,   x1, y0, x1, y0 + ch,
-            x0, y1, x0 + cw, y1,   x0, y1, x0, y1 - ch,
-            x1, y1, x1 - cw, y1,   x1, y1, x1, y1 - ch
-        };
-        draw_verts(segs, 16, GL_LINES, r, g, b, a);
+    void push_tri(float x, float y, float r, float g, float b, float a) {
+        if (tri_count < kMaxTriVerts) tri_buf[tri_count++] = {x, y, r, g, b, a};
+    }
+
+    void push_line_v(float x, float y, float r, float g, float b, float a) {
+        if (line_count < kMaxLineVerts) line_buf[line_count++] = {x, y, r, g, b, a};
     }
 
     void draw_filled(float x0, float y0, float x1, float y1, float r, float g, float b, float a) {
-        float tri[12] = {x0, y0, x1, y0, x1, y1, x0, y0, x1, y1, x0, y1};
-        draw_verts(tri, 6, GL_TRIANGLES, r, g, b, a);
+        x0 = roundf(x0); y0 = roundf(y0);
+        x1 = roundf(x1); y1 = roundf(y1);
+        push_tri(x0, y0, r, g, b, a); push_tri(x1, y0, r, g, b, a); push_tri(x1, y1, r, g, b, a);
+        push_tri(x0, y0, r, g, b, a); push_tri(x1, y1, r, g, b, a); push_tri(x0, y1, r, g, b, a);
     }
 
     void draw_line(float x0, float y0, float x1, float y1, float r, float g, float b, float a) {
-        float pts[4] = {x0, y0, x1, y1};
-        draw_verts(pts, 2, GL_LINES, r, g, b, a);
+        push_line_v(floorf(x0) + 0.5f, floorf(y0) + 0.5f, r, g, b, a);
+        push_line_v(floorf(x1) + 0.5f, floorf(y1) + 0.5f, r, g, b, a);
+    }
+
+    void draw_corners(float x0, float y0, float x1, float y1, float r, float g, float b, float a) {
+        float cw = roundf((x1 - x0) * 0.26f);
+        float ch = roundf((y1 - y0) * 0.20f);
+        draw_line(x0, y0, x0 + cw, y0, r, g, b, a); draw_line(x0, y0, x0, y0 + ch, r, g, b, a);
+        draw_line(x1, y0, x1 - cw, y0, r, g, b, a); draw_line(x1, y0, x1, y0 + ch, r, g, b, a);
+        draw_line(x0, y1, x0 + cw, y1, r, g, b, a); draw_line(x0, y1, x0, y1 - ch, r, g, b, a);
+        draw_line(x1, y1, x1 - cw, y1, r, g, b, a); draw_line(x1, y1, x1, y1 - ch, r, g, b, a);
     }
 
     void draw_text(float x, float y, float scale, const char *str, float r, float g, float b, float a) {
@@ -330,6 +349,25 @@ struct GlRenderer {
             }
             cx += 6.0f * scale;
         }
+    }
+
+    void flush() {
+        if (!prog) return;
+        glUseProgram(prog);
+        glEnableVertexAttribArray(loc_pos);
+        glEnableVertexAttribArray(loc_col);
+        if (tri_count > 0) {
+            glVertexAttribPointer(loc_pos, 2, GL_FLOAT, GL_FALSE, sizeof(BatchVert), &tri_buf[0].x);
+            glVertexAttribPointer(loc_col, 4, GL_FLOAT, GL_FALSE, sizeof(BatchVert), &tri_buf[0].r);
+            glDrawArrays(GL_TRIANGLES, 0, tri_count);
+        }
+        if (line_count > 0) {
+            glVertexAttribPointer(loc_pos, 2, GL_FLOAT, GL_FALSE, sizeof(BatchVert), &line_buf[0].x);
+            glVertexAttribPointer(loc_col, 4, GL_FLOAT, GL_FALSE, sizeof(BatchVert), &line_buf[0].r);
+            glDrawArrays(GL_LINES, 0, line_count);
+        }
+        glDisableVertexAttribArray(loc_pos);
+        glDisableVertexAttribArray(loc_col);
     }
 };
 
@@ -472,6 +510,7 @@ int main() {
     const EGLint ctx_attribs[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
     EGLContext egl_ctx = eglCreateContext(dpy, egl_cfg, EGL_NO_CONTEXT, ctx_attribs);
     eglMakeCurrent(dpy, egl_surf, egl_surf, egl_ctx);
+    eglSwapInterval(dpy, 1);
 
     EGLint sw = 0, sh = 0;
     eglQuerySurface(dpy, egl_surf, EGL_WIDTH, &sw);
@@ -509,6 +548,7 @@ int main() {
         glViewport(0, 0, sw, sh);
         glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
         glClear(GL_COLOR_BUFFER_BIT);
+        glr.begin_frame();
 
         if (g_bgmi_pid <= 0 || ue4_base == 0) {
             eglSwapBuffers(dpy, egl_surf);
@@ -648,8 +688,8 @@ int main() {
             last_status = now;
         }
 
+        glr.flush();
         eglSwapBuffers(dpy, egl_surf);
-        usleep(16600);
     }
 
     void *tx_hide = calloc(1, 4096); tx_ctor(tx_hide);
