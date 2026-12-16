@@ -39,7 +39,7 @@ static bool read_mem(uint64_t addr, void *out, uint32_t size) {
 }
 
 template <typename T>
-static T read_val(uint64_t addr) { T v{}; read_mem(addr, &v, sizeof(T)); return v; }
+static T read_val(uint64_t addr) { T v{}; read_mem(addr, &v, sizeof(v)); return v; }
 
 static pid_t find_pid(const char *pkg) {
     DIR *dir = opendir("/proc");
@@ -72,6 +72,65 @@ static bool read_fname(uint64_t gnames, uint32_t id, char *out, size_t len) {
     return strlen(out) >= 3 && isprint(static_cast<unsigned char>(out[0]));
 }
 
+static bool read_fstring(uint64_t pawn_addr, uint32_t off, char *out, size_t out_sz) {
+    uint64_t data = read_val<uint64_t>(pawn_addr + off);
+    int32_t count = read_val<int32_t>(pawn_addr + off + 8);
+    int32_t maxc  = read_val<int32_t>(pawn_addr + off + 12);
+    if (!is_valid_ptr(data) || count < 3 || count > 32 || maxc < count || maxc > 64) return false;
+    uint16_t raw[33] = {0};
+    if (!read_mem(data, raw, static_cast<uint32_t>(count * 2))) return false;
+    size_t pos = 0;
+    int valid_chars = 0;
+    for (int i = 0; i < count && pos + 1 < out_sz; ++i) {
+        if (raw[i] == 0) break;
+        if (raw[i] >= 32 && raw[i] <= 126) {
+            out[pos++] = static_cast<char>(raw[i]);
+            ++valid_chars;
+        } else {
+            return false;
+        }
+    }
+    out[pos] = '\0';
+    return valid_chars >= 3;
+}
+static void inspect_pawn(const char *tag, uint64_t pawn) {
+    printf("\n=== %s (0x%llX) ===\n", tag, static_cast<unsigned long long>(clean_ptr(pawn)));
+    uint32_t name_off = 0;
+    for (uint32_t off = 0x700; off <= 0xC00; off += 8) {
+        char s[40] = {0};
+        if (read_fstring(pawn, off, s, sizeof(s))) {
+            printf("  FString +0x%X: \"%s\"\n", off, s);
+            if (!name_off) name_off = off;
+        }
+    }
+
+    uint32_t t_start = (name_off > 0x80) ? (name_off - 0x80) : 0x800;
+    uint32_t t_end   = (name_off > 0)    ? (name_off + 0x100) : 0xB00;
+    printf("  TeamID candidates (0x%X..0x%X):", t_start, t_end);
+    for (uint32_t off = t_start; off <= t_end; off += 4) {
+        int32_t v = read_val<int32_t>(pawn + off);
+        if (v >= 1 && v <= 100) printf(" +0x%X=%d", off, v);
+    }
+    printf("\n");
+
+    uint64_t mesh = read_val<uint64_t>(pawn + 0x510ULL);
+    if (is_valid_ptr(mesh)) {
+        uint8_t mbuf[0x720] = {0};
+        if (read_mem(mesh, mbuf, sizeof(mbuf))) {
+            for (uint32_t roff = 0x200; roff <= 0x6F0; roff += 4) {
+                float t[3];
+                memcpy(t, mbuf + roff, sizeof(t));
+                if (std::isfinite(t[0]) && std::isfinite(t[1]) && std::isfinite(t[2]) &&
+                    t[0] > 5.0f && t[0] < 100000.0f &&
+                    fabsf(t[0] - t[1]) < 2.0f && fabsf(t[1] - t[2]) < 5.0f) {
+                    printf("  MeshVis +0x%X: (%.2f, %.2f, %.2f)\n", roff, t[0], t[1], t[2]);
+                    roff += 8;
+                }
+            }
+        }
+    }
+}
+
 int main() {
     g_pid = find_pid("com.pubg.imobile");
     g_fd = open("/dev/kdisp_sync", O_RDWR);
@@ -86,65 +145,39 @@ int main() {
     uint64_t actors = read_val<uint64_t>(level + 0xA0ULL);
     int32_t count   = read_val<int32_t>(level + 0xA8ULL);
 
-    uint64_t pc = 0, pawn = 0;
+    uint64_t pc = 0, local_pawn = 0;
+    uint64_t others[2] = {0, 0};
+    int other_cnt = 0;
+
     for (int i = 0; i < count && i < 15000; ++i) {
         uint64_t act = read_val<uint64_t>(actors + static_cast<uint64_t>(i) * 8ULL);
+        if (!is_valid_ptr(act)) continue;
         char cn[96];
         if (!read_fname(gnames, read_val<uint32_t>(act + 0x18ULL), cn, sizeof(cn))) continue;
-        if (!pc && strstr(cn, "PlayerController")) pc = act;
-        if (!pawn && strstr(cn, "BP_PlayerPawn")) pawn = act;
-    }
-
-    // 1. CameraLocation inside CameraManager (PC+0x548)
-    float ppos[3] = {0};
-    uint64_t root = read_val<uint64_t>(pawn + 0x150ULL);
-    read_mem(root + 0x128ULL, ppos, sizeof(ppos));
-    uint64_t cam = read_val<uint64_t>(pc + 0x548ULL);
-    if (is_valid_ptr(cam)) {
-        uint8_t cbuf[0x1800] = {0};
-        if (read_mem(cam, cbuf, sizeof(cbuf))) {
-            for (uint32_t off = 0x300; off <= 0x17E0; off += 4) {
-                float v[3]; memcpy(v, cbuf + off, sizeof(v));
-                if (fabsf(v[0] - ppos[0]) < 500.0f && fabsf(v[1] - ppos[1]) < 500.0f && fabsf(v[2] - ppos[2]) < 500.0f &&
-                    (fabsf(v[0]) + fabsf(v[1]) > 100.0f)) {
-                    printf("CamLoc +0x%X: (%.1f, %.1f, %.1f)\n", off, v[0], v[1], v[2]);
-                    off += 0x18;
-                }
-            }
+        if (!pc && strstr(cn, "PlayerController")) {
+            pc = act;
+            local_pawn = clean_ptr(read_val<uint64_t>(pc + 0x4B8ULL));
         }
     }
 
-    // 2. Mesh + LastRenderTime (visibility check)
-    for (uint32_t off = 0x3B0; off <= 0x520; off += 8) {
-        uint64_t m = read_val<uint64_t>(pawn + off);
-        char mn[96];
-        if (read_fname(gnames, read_val<uint32_t>(m + 0x18ULL), mn, sizeof(mn)) && strstr(mn, "Mesh")) {
-            printf("Mesh Pawn+0x%X -> %s\n", off, mn);
-            uint8_t mbuf[0x480] = {0};
-            if (read_mem(m, mbuf, sizeof(mbuf))) {
-                for (uint32_t roff = 0x200; roff <= 0x450; roff += 4) {
-                    float t[2]; memcpy(t, mbuf + roff, sizeof(t));
-                    if (t[0] > 5.0f && t[0] < 50000.0f && fabsf(t[0] - t[1]) < 0.5f) {
-                        printf("  VisTime Mesh+0x%X: %.2f / %.2f\n", roff, t[0], t[1]);
-                    }
-                }
-            }
-            break;
+    for (int i = 0; i < count && i < 15000 && other_cnt < 2; ++i) {
+        uint64_t act = read_val<uint64_t>(actors + static_cast<uint64_t>(i) * 8ULL);
+        uint64_t ca = clean_ptr(act);
+        if (!is_valid_ptr(ca) || ca == local_pawn) continue;
+        char cn[96];
+        if (!read_fname(gnames, read_val<uint32_t>(ca + 0x18ULL), cn, sizeof(cn))) continue;
+        if (strstr(cn, "BP_PlayerPawn") || strstr(cn, "TrainingAI") || strstr(cn, "STExtraPlayer")) {
+            others[other_cnt++] = ca;
         }
     }
 
-    // 3. CurrentWeapon inside CharacterWeaponManager (Pawn+0x2768)
-    uint64_t wmgr = read_val<uint64_t>(pawn + 0x2768ULL);
-    if (is_valid_ptr(wmgr)) {
-        for (uint32_t off = 0x100; off <= 0x600; off += 8) {
-            uint64_t w = read_val<uint64_t>(wmgr + off);
-            char wn[96];
-            if (read_fname(gnames, read_val<uint32_t>(w + 0x18ULL), wn, sizeof(wn)) &&
-                (strstr(wn, "Weapon") || strstr(wn, "Rifle") || strstr(wn, "Shoot") || strstr(wn, "BP_"))) {
-                printf("Weapon WMgr+0x%X -> %s\n", off, wn);
-            }
-        }
+    if (is_valid_ptr(local_pawn)) inspect_pawn("LOCAL_PAWN", local_pawn);
+    for (int i = 0; i < other_cnt; ++i) {
+        char label[32];
+        snprintf(label, sizeof(label), "OTHER_PAWN_%d", i + 1);
+        inspect_pawn(label, others[i]);
     }
+
     close(g_fd);
     return 0;
 }
