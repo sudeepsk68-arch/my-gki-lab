@@ -1,0 +1,27 @@
+name: Build Magic Bullet Offset Probe
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'mb_probe.cpp'
+      - '.github/workflows/build-mb-probe.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile arm64 mb_probe with Android NDK
+        run: |
+          CXX="${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang++"
+          "$CXX" -O2 -Wall -static-libstdc++ -o mb_probe mb_probe.cpp -lm
+          "${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" mb_probe
+
+      - name: Upload mb_probe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mb-probe
+          path: mb_probe
