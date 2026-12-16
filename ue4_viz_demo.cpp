@@ -39,18 +39,19 @@ struct FTransform {
 };
 
 struct VizConfig {
-    float max_dist_m   = 350.0f;
+    float max_dist_m    = 350.0f;
     float radar_range_m = 120.0f;
-    bool draw_boxes    = true;
-    bool draw_bones    = true;
-    bool draw_lines    = true;
-    bool draw_radar    = true;
-    bool draw_arrows   = true;
-    bool draw_health   = true;
-    bool draw_labels   = true;
+    bool draw_boxes     = true;
+    bool full_box       = false;
+    bool draw_bones     = true;
+    bool draw_lines     = true;
+    bool draw_radar     = true;
+    bool draw_arrows    = true;
+    bool draw_health    = true;
+    bool draw_labels    = true;
 };
 
-// Replace these placeholder offsets with your own test-app dump values
+// Populate with your test application's UE4 offsets or pass via --gnames / --gworld / --vmatrix
 struct EngineOffsets {
     uint64_t gnames_ptr      = 0x0;
     uint64_t gnames_arr_off  = 0x110;
@@ -190,7 +191,7 @@ static const ActorMetaCache &get_cached_meta(uint64_t pawn, uint64_t team_off, t
         e.pawn = pawn;
         int32_t tid = read_val<int32_t>(pawn + team_off);
         e.team_id = (tid > 0 && tid < 10000) ? tid : 0;
-        snprintf(e.name, sizeof(e.name), "ENTITY_%04llX",
+        snprintf(e.name, sizeof(e.name), "ENT_%04llX",
                  static_cast<unsigned long long>(clean_ptr(pawn) & 0xFFFFULL));
         e.updated_at = now;
     }
@@ -219,6 +220,8 @@ static uint32_t resolve_c2w_offset(uint64_t mesh, const Vec3 &root_pos) {
             fabsf(ft.trans[0] - root_pos.x) < 250.0f &&
             fabsf(ft.trans[1] - root_pos.y) < 250.0f) {
             g_c2w_offset = off;
+            printf("[OK] ComponentToWorld resolved at Mesh+0x%X\n", g_c2w_offset);
+            fflush(stdout);
             return g_c2w_offset;
         }
     }
@@ -386,6 +389,13 @@ struct GlRenderer {
         }
     }
 
+    void draw_box_rect(float x0, float y0, float x1, float y1, float r, float g, float b, float a) {
+        draw_line(x0, y0, x1, y0, r, g, b, a);
+        draw_line(x1, y0, x1, y1, r, g, b, a);
+        draw_line(x1, y1, x0, y1, r, g, b, a);
+        draw_line(x0, y1, x0, y0, r, g, b, a);
+    }
+
     void draw_corners(float x0, float y0, float x1, float y1, float r, float g, float b, float a) {
         float cw = roundf((x1 - x0) * 0.26f);
         float ch = roundf((y1 - y0) * 0.20f);
@@ -450,22 +460,58 @@ static ANativeWindow *extract_native_window(void *surface_obj) {
     return nullptr;
 }
 
+static void draw_bone_chain(GlRenderer &glr, const float vmat[16], float half_w, float half_h,
+                            uint64_t bone_arr, int32_t bone_cnt, const FTransform &c2w,
+                            const int *indices, int count) {
+    float prev_x = 0.0f, prev_y = 0.0f;
+    bool has_prev = false;
+    for (int i = 0; i < count; ++i) {
+        Vec3 bw{};
+        float bsx = 0.0f, bsy = 0.0f, bd = 0.0f;
+        if (read_bone_world(bone_arr, bone_cnt, c2w, indices[i], bw) &&
+            w2s_project(vmat, bw, half_w, half_h, bsx, bsy, bd)) {
+            if (has_prev) {
+                glr.draw_line(prev_x, prev_y, bsx, bsy, 1.0f, 0.85f, 0.20f, 0.88f);
+            }
+            prev_x = bsx;
+            prev_y = bsy;
+            has_prev = true;
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     signal(SIGINT, on_sigint);
     signal(SIGTERM, on_sigint);
 
     VizConfig cfg{};
+    EngineOffsets off{};
     const char *target_pkg = "com.example.ue4demo";
+
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--pkg") == 0 && i + 1 < argc) target_pkg = argv[++i];
+        else if (strcmp(argv[i], "--gnames") == 0 && i + 1 < argc) off.gnames_ptr = strtoull(argv[++i], nullptr, 0);
+        else if (strcmp(argv[i], "--gworld") == 0 && i + 1 < argc) off.gworld_ptr = strtoull(argv[++i], nullptr, 0);
+        else if (strcmp(argv[i], "--vmatrix") == 0 && i + 1 < argc) off.vmatrix_ptr = strtoull(argv[++i], nullptr, 0);
         else if (strcmp(argv[i], "--dist") == 0 && i + 1 < argc) cfg.max_dist_m = strtof(argv[++i], nullptr);
         else if (strcmp(argv[i], "--radar-range") == 0 && i + 1 < argc) cfg.radar_range_m = strtof(argv[++i], nullptr);
+        else if (strcmp(argv[i], "--full-box") == 0) cfg.full_box = true;
         else if (strcmp(argv[i], "--no-boxes") == 0) cfg.draw_boxes = false;
         else if (strcmp(argv[i], "--no-bones") == 0) cfg.draw_bones = false;
         else if (strcmp(argv[i], "--no-lines") == 0) cfg.draw_lines = false;
         else if (strcmp(argv[i], "--no-radar") == 0) cfg.draw_radar = false;
         else if (strcmp(argv[i], "--no-arrows") == 0) cfg.draw_arrows = false;
     }
+
+    printf("[INFO] Package=%s GNames=0x%llX GWorld=0x%llX VMatrix=0x%llX\n",
+           target_pkg,
+           static_cast<unsigned long long>(off.gnames_ptr),
+           static_cast<unsigned long long>(off.gworld_ptr),
+           static_cast<unsigned long long>(off.vmatrix_ptr));
+    if (off.gnames_ptr == 0 || off.gworld_ptr == 0 || off.vmatrix_ptr == 0) {
+        printf("[WARN] One or more EngineOffsets are 0x0; pass --gnames/--gworld/--vmatrix or populate EngineOffsets.\n");
+    }
+    fflush(stdout);
 
     g_drv_fd = open("/dev/kdisp_sync", O_RDWR);
     if (g_drv_fd < 0) {
@@ -530,7 +576,7 @@ int main(int argc, char **argv) {
     ok &= load_sym(libgui,    "_ZN7android21SurfaceComposerClient11Transaction17setTrustedOverlayERKNS_2spINS_14SurfaceControlEEEb", tx_set_trusted);
     ok &= load_sym(libgui,    "_ZN7android21SurfaceComposerClient11Transaction4showERKNS_2spINS_14SurfaceControlEEE", tx_show);
     ok &= load_sym(libgui,    "_ZN7android21SurfaceComposerClient11Transaction5applyEbb", tx_apply);
-    if (!ok) { close(g_drv_fd); return 1; }
+    if (!ok) { printf("[ERR] missing libgui/libbinder symbols\n"); close(g_drv_fd); return 1; }
 
     StrongPtr ps = ps_self();
     if (ps.ptr) ps_start_pool(ps.ptr);
@@ -541,6 +587,7 @@ int main(int argc, char **argv) {
     constexpr uint32_t kSurfW = 2560, kSurfH = 1600;
     StrongPtr sc{}, no_parent{};
     if (create_checked(client, name_buf, kSurfW, kSurfH, WINDOW_FORMAT_RGBA_8888, &sc, 0, &no_parent, meta_buf, nullptr) != 0 || !sc.ptr) {
+        printf("[ERR] createSurfaceChecked failed\n");
         close(g_drv_fd);
         return 1;
     }
@@ -554,7 +601,7 @@ int main(int argc, char **argv) {
 
     StrongPtr surf = get_surface(sc.ptr);
     ANativeWindow *win = extract_native_window(surf.ptr);
-    if (!win) { close(g_drv_fd); return 1; }
+    if (!win) { printf("[ERR] ANativeWindow not found\n"); close(g_drv_fd); return 1; }
 
     EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     eglInitialize(dpy, nullptr, nullptr);
@@ -580,10 +627,11 @@ int main(int argc, char **argv) {
     float half_h = static_cast<float>(sh) * 0.5f;
 
     GlRenderer glr{};
-    if (!glr.init(sw, sh)) { close(g_drv_fd); return 1; }
+    if (!glr.init(sw, sh)) { printf("[ERR] GLES2 init failed\n"); close(g_drv_fd); return 1; }
 
-    EngineOffsets off{};
     uint64_t mod_base = 0;
+    time_t last_log = 0, fps_timer = time(nullptr);
+    int frame_counter = 0, current_fps = 0;
 
     while (g_running) {
         if (g_tgt_pid <= 0 || kill(g_tgt_pid, 0) != 0) {
@@ -595,7 +643,12 @@ int main(int argc, char **argv) {
             if (g_tgt_pid > 0) {
                 kdisp_mod_req m2{}; m2.pid = g_tgt_pid;
                 strncpy(m2.name, "libUE4.so", sizeof(m2.name) - 1);
-                if (ioctl(g_drv_fd, KDISP_IOC_MOD_BASE, &m2) == 0) mod_base = m2.base;
+                if (ioctl(g_drv_fd, KDISP_IOC_MOD_BASE, &m2) == 0) {
+                    mod_base = m2.base;
+                    printf("[OK] Attached PID=%d libUE4=0x%llX\n",
+                           g_tgt_pid, static_cast<unsigned long long>(mod_base));
+                    fflush(stdout);
+                }
             }
         }
 
@@ -607,27 +660,37 @@ int main(int argc, char **argv) {
         constexpr float kRadarX = 140.0f, kRadarY = 140.0f, kRadarR = 100.0f;
         if (cfg.draw_radar) {
             glr.draw_circle(kRadarX, kRadarY, kRadarR, 0.35f, 0.85f, 1.0f, 0.65f);
+            glr.draw_circle(kRadarX, kRadarY, kRadarR * 0.5f, 0.35f, 0.85f, 1.0f, 0.30f);
             glr.draw_line(kRadarX - kRadarR, kRadarY, kRadarX + kRadarR, kRadarY, 0.35f, 0.85f, 1.0f, 0.25f);
             glr.draw_line(kRadarX, kRadarY - kRadarR, kRadarX, kRadarY + kRadarR, 0.35f, 0.85f, 1.0f, 0.25f);
             glr.draw_filled(kRadarX - 3.0f, kRadarY - 3.0f, kRadarX + 3.0f, kRadarY + 3.0f, 1.0f, 1.0f, 1.0f, 0.95f);
         }
 
-        int entity_count = 0, visible_count = 0;
+        int entity_count = 0, visible_count = 0, actor_count = 0;
         time_t now = time(nullptr);
+        ++frame_counter;
+        if (now - fps_timer >= 1) {
+            current_fps = frame_counter;
+            frame_counter = 0;
+            fps_timer = now;
+        }
 
-        if (g_tgt_pid > 0 && mod_base != 0 && off.gnames_ptr != 0 && off.gworld_ptr != 0) {
+        bool ready = (g_tgt_pid > 0 && mod_base != 0 &&
+                      off.gnames_ptr != 0 && off.gworld_ptr != 0 && off.vmatrix_ptr != 0);
+
+        if (ready) {
             uint64_t gn_p1  = read_val<uint64_t>(mod_base + off.gnames_ptr);
             uint64_t gnames = is_valid_ptr(gn_p1) ? read_val<uint64_t>(gn_p1 + off.gnames_arr_off) : 0;
             uint64_t gw_p1  = read_val<uint64_t>(mod_base + off.gworld_ptr);
             uint64_t uworld = is_valid_ptr(gw_p1) ? read_val<uint64_t>(gw_p1 + off.uworld_bias) : 0;
             uint64_t level  = is_valid_ptr(uworld) ? read_val<uint64_t>(uworld + off.level_off) : 0;
-            uint64_t vm_p1  = (off.vmatrix_ptr != 0) ? read_val<uint64_t>(mod_base + off.vmatrix_ptr) : 0;
+            uint64_t vm_p1  = read_val<uint64_t>(mod_base + off.vmatrix_ptr);
             uint64_t vbase  = is_valid_ptr(vm_p1) ? read_val<uint64_t>(vm_p1 + off.vmatrix_base) : 0;
 
             float vmat[16] = {0};
             bool has_vmat = is_valid_ptr(vbase) && read_mem(vbase + off.vmatrix_off, vmat, sizeof(vmat));
             uint64_t actors = is_valid_ptr(level) ? read_val<uint64_t>(level + off.actors_off) : 0;
-            int32_t actor_count = is_valid_ptr(level) ? read_val<int32_t>(level + off.actor_cnt_off) : 0;
+            actor_count = is_valid_ptr(level) ? read_val<int32_t>(level + off.actor_cnt_off) : 0;
 
             uint64_t local_pawn = 0;
             Vec3 cam_loc{0.0f, 0.0f, 0.0f};
@@ -730,13 +793,16 @@ int main(int argc, char **argv) {
                             glr.draw_line(half_w, 48.0f, head_x, top_y, cr, cg, cb, 0.55f);
                         }
                         if (cfg.draw_boxes) {
-                            glr.draw_corners(left_x, top_y, right_x, bot_y, cr, cg, cb, 0.95f);
+                            if (cfg.full_box) glr.draw_box_rect(left_x, top_y, right_x, bot_y, cr, cg, cb, 0.95f);
+                            else glr.draw_corners(left_x, top_y, right_x, bot_y, cr, cg, cb, 0.95f);
                         }
                         if (cfg.draw_health) {
                             float ratio = (hp > 100.0f) ? 1.0f : (hp / 100.0f);
                             float bar_h = (bot_y - top_y) * ratio;
+                            float hr = (ratio < 0.5f) ? 1.0f : (1.0f - ratio) * 2.0f;
+                            float hg = (ratio > 0.5f) ? 1.0f : ratio * 2.0f;
                             glr.draw_filled(left_x - 8.0f, top_y, left_x - 3.0f, bot_y, 0.0f, 0.0f, 0.0f, 0.65f);
-                            glr.draw_filled(left_x - 8.0f, bot_y - bar_h, left_x - 3.0f, bot_y, 0.1f, 1.0f, 0.3f, 0.95f);
+                            glr.draw_filled(left_x - 8.0f, bot_y - bar_h, left_x - 3.0f, bot_y, hr, hg, 0.2f, 0.95f);
                         }
 
                         uint32_t c2w_off = resolve_c2w_offset(mesh, pos);
@@ -744,22 +810,12 @@ int main(int argc, char **argv) {
                         if (cfg.draw_bones && c2w_off != 0 && read_mem(mesh + c2w_off, &c2w, sizeof(c2w))) {
                             uint64_t bone_arr = read_val<uint64_t>(mesh + off.bone_arr_off);
                             int32_t bone_cnt = read_val<int32_t>(mesh + off.bone_cnt_off);
-                            const int chain[] = {1, 2, 4, 5, 6, 8};
-                            float prev_x = 0, prev_y = 0;
-                            bool has_prev = false;
-                            for (int bidx : chain) {
-                                Vec3 bw{};
-                                float bsx = 0, bsy = 0, bd = 0;
-                                if (read_bone_world(bone_arr, bone_cnt, c2w, bidx, bw) &&
-                                    w2s_project(vmat, bw, half_w, half_h, bsx, bsy, bd)) {
-                                    if (has_prev) glr.draw_line(prev_x, prev_y, bsx, bsy, 1.0f, 0.85f, 0.20f, 0.85f);
-                                    prev_x = bsx; prev_y = bsy; has_prev = true;
-                                }
-                            }
+                            const int spine[] = {1, 2, 4, 5, 6, 8};
+                            draw_bone_chain(glr, vmat, half_w, half_h, bone_arr, bone_cnt, c2w, spine, 6);
                         }
 
                         if (cfg.draw_labels) {
-                            char hdr[52] = {0};
+                            char hdr[64] = {0};
                             if (meta.team_id > 0) snprintf(hdr, sizeof(hdr), "[%d] %s", meta.team_id, meta.name);
                             else snprintf(hdr, sizeof(hdr), "%s", meta.name);
                             float hw = static_cast<float>(strlen(hdr)) * 12.0f;
@@ -767,8 +823,9 @@ int main(int argc, char **argv) {
                             glr.draw_filled(hx - 4.0f, top_y - 22.0f, hx + hw + 4.0f, top_y - 4.0f, 0.05f, 0.05f, 0.08f, 0.72f);
                             glr.draw_text(hx, top_y - 19.0f, 2.0f, hdr, 1.0f, 1.0f, 1.0f, 0.98f);
 
-                            char dtxt[20] = {0};
-                            snprintf(dtxt, sizeof(dtxt), "%dM", static_cast<int>(dist_m + 0.5f));
+                            char dtxt[28] = {0};
+                            snprintf(dtxt, sizeof(dtxt), "%dM HP:%d",
+                                     static_cast<int>(dist_m + 0.5f), static_cast<int>(hp + 0.5f));
                             float dw = static_cast<float>(strlen(dtxt)) * 12.0f;
                             glr.draw_text(head_x - dw * 0.5f, bot_y + 5.0f, 2.0f, dtxt, 1.0f, 0.9f, 0.25f, 0.98f);
                         }
@@ -777,12 +834,21 @@ int main(int argc, char **argv) {
             }
         }
 
-        char banner[48] = {0};
-        snprintf(banner, sizeof(banner), "ENTITIES: %d  VIS: %d", entity_count, visible_count);
-        float bw = static_cast<float>(strlen(banner)) * 15.0f;
+        const char *state_tag = (g_tgt_pid <= 0) ? "WAIT_PID" : (!ready ? "NO_OFFSETS" : "ACTIVE");
+        char banner[72] = {0};
+        snprintf(banner, sizeof(banner), "ENT:%d VIS:%d FPS:%d [%s]",
+                 entity_count, visible_count, current_fps, state_tag);
+        float bw = static_cast<float>(strlen(banner)) * 14.0f;
         float bx = half_w - bw * 0.5f;
         glr.draw_filled(bx - 14.0f, 12.0f, bx + bw + 14.0f, 42.0f, 0.06f, 0.07f, 0.10f, 0.80f);
-        glr.draw_text(bx, 18.0f, 2.5f, banner, 1.0f, 0.30f, 0.30f, 0.98f);
+        glr.draw_text(bx, 18.0f, 2.3f, banner, 1.0f, 0.30f, 0.30f, 0.98f);
+
+        if (now - last_log >= 5) {
+            printf("[STATUS] state=%s pid=%d actors=%d entities=%d vis=%d fps=%d\n",
+                   state_tag, g_tgt_pid, actor_count, entity_count, visible_count, current_fps);
+            fflush(stdout);
+            last_log = now;
+        }
 
         glr.flush();
         eglSwapBuffers(dpy, egl_surf);
@@ -794,5 +860,6 @@ int main(int argc, char **argv) {
     eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     eglDestroySurface(dpy, egl_surf); eglDestroyContext(dpy, egl_ctx); eglTerminate(dpy);
     if (g_drv_fd >= 0) close(g_drv_fd);
+    printf("[OK] Cleanly stopped\n");
     return 0;
 }
