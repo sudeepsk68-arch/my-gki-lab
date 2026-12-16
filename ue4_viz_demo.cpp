@@ -92,12 +92,19 @@ enum EntityKind : uint8_t {
 
 struct FNameCacheEntry { uint32_t id; uint8_t kind; };
 struct ActorMetaCache  { uint64_t pawn; int32_t team_id; char name[40]; time_t updated_at; };
+struct VisStateCache   { uint64_t pawn; int8_t vis_streak; bool stable_vis; };
 
 static constexpr int kFNameCacheSize = 2048;
 static constexpr int kActorCacheSize = 128;
-static FNameCacheEntry g_fn_cache[kFNameCacheSize] = {};
+static constexpr int kVisCacheSize   = 128;
+static constexpr int kMaxActorsRead  = 4096;
+
+static FNameCacheEntry g_fn_cache[kFNameCacheSize]    = {};
 static ActorMetaCache  g_actor_cache[kActorCacheSize] = {};
-static uint32_t g_c2w_offset = 0;
+static VisStateCache   g_vis_cache[kVisCacheSize]     = {};
+static uint64_t        g_actor_ptrs[kMaxActorsRead]   = {};
+static uint32_t        g_c2w_offset                   = 0;
+static int32_t         g_bone_arr_rel                 = 0;
 
 static volatile sig_atomic_t g_running = 1;
 static int   g_drv_fd  = -1;
@@ -116,7 +123,7 @@ static bool read_mem(uint64_t addr, void *out, uint32_t size) {
     if (!is_valid_ptr(c) || size == 0) return false;
     auto *dst = reinterpret_cast<uint8_t *>(out);
     for (uint32_t done = 0; done < size; ) {
-        uint32_t chunk = (size - done > 2048) ? 2048 : (size - done);
+        uint32_t chunk = (size - done > 4096) ? 4096 : (size - done);
         kdisp_read_req req{g_tgt_pid, chunk, c + done, reinterpret_cast<uint64_t>(dst + done)};
         if (ioctl(g_drv_fd, KDISP_IOC_READ_MEM, &req) != 0) return false;
         done += chunk;
@@ -192,6 +199,30 @@ static uint8_t classify_actor_id(uint64_t gnames_arr, uint32_t id) {
     g_fn_cache[slot].id = id;
     g_fn_cache[slot].kind = kind;
     return kind;
+}
+
+static bool get_smoothed_vis(uint64_t pawn, bool raw_vis) {
+    int slot = -1, oldest = 0;
+    for (int i = 0; i < kVisCacheSize; ++i) {
+        if (g_vis_cache[i].pawn == pawn) { slot = i; break; }
+        if (g_vis_cache[i].pawn == 0 && slot < 0) slot = i;
+    }
+    if (slot < 0) slot = oldest;
+    VisStateCache &v = g_vis_cache[slot];
+    if (v.pawn != pawn) {
+        v.pawn = pawn;
+        v.vis_streak = 0;
+        v.stable_vis = raw_vis;
+        return v.stable_vis;
+    }
+    if (raw_vis) {
+        v.vis_streak = (v.vis_streak < 6) ? static_cast<int8_t>(v.vis_streak + 1) : 6;
+        if (v.vis_streak >= 4) v.stable_vis = true;
+    } else {
+        v.vis_streak = (v.vis_streak > -6) ? static_cast<int8_t>(v.vis_streak - 1) : -6;
+        if (v.vis_streak <= -3) v.stable_vis = false;
+    }
+    return v.stable_vis;
 }
 
 static int32_t read_team_id_any(uint64_t pawn, const EngineOffsets &off) {
@@ -325,11 +356,11 @@ static Vec3 transform_point(const FTransform &c2w, const Vec3 &local) {
 }
 
 static bool read_bone_world(uint64_t bone_arr, int32_t bone_cnt, const FTransform &c2w, int idx, Vec3 &out) {
-    if (!is_valid_ptr(bone_arr) || idx < 0 || idx >= bone_cnt || bone_cnt > 256) return false;
+    if (!is_valid_ptr(bone_arr) || idx < 0 || idx >= bone_cnt || bone_cnt > 128) return false;
     FTransform b{};
     if (!read_mem(bone_arr + static_cast<uint64_t>(idx) * sizeof(FTransform), &b, sizeof(b))) return false;
     if (!std::isfinite(b.trans[0]) || !std::isfinite(b.trans[1]) || !std::isfinite(b.trans[2])) return false;
-    if (fabsf(b.trans[0]) > 2000.0f || fabsf(b.trans[1]) > 2000.0f || fabsf(b.trans[2]) > 2000.0f) return false;
+    if (fabsf(b.trans[0]) > 600.0f || fabsf(b.trans[1]) > 600.0f || fabsf(b.trans[2]) > 600.0f) return false;
     out = transform_point(c2w, {b.trans[0], b.trans[1], b.trans[2]});
     return std::isfinite(out.x) && std::isfinite(out.y) && std::isfinite(out.z);
 }
@@ -434,7 +465,7 @@ struct GlRenderer {
         glUniform2f(loc_scale, 2.0f / static_cast<float>(w), 2.0f / static_cast<float>(h));
         glDisable(GL_SCISSOR_TEST); glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE);
         glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        glLineWidth(2.0f);
+        glLineWidth(1.5f);
         return true;
     }
 
@@ -458,12 +489,12 @@ struct GlRenderer {
     }
 
     void draw_line(float x0, float y0, float x1, float y1, float r, float g, float b, float a) {
-        push_line_v(floorf(x0) + 0.5f, floorf(y0) + 0.5f, r, g, b, a);
-        push_line_v(floorf(x1) + 0.5f, floorf(y1) + 0.5f, r, g, b, a);
+        push_line_v(x0, y0, r, g, b, a);
+        push_line_v(x1, y1, r, g, b, a);
     }
 
     void draw_circle(float cx, float cy, float radius, float r, float g, float b, float a) {
-        constexpr int kSegs = 48;
+        constexpr int kSegs = 64;
         for (int i = 0; i < kSegs; ++i) {
             float a0 = (6.2831853f * static_cast<float>(i)) / static_cast<float>(kSegs);
             float a1 = (6.2831853f * static_cast<float>(i + 1)) / static_cast<float>(kSegs);
@@ -543,17 +574,61 @@ static ANativeWindow *extract_native_window(void *surface_obj) {
     return nullptr;
 }
 
+static bool resolve_bone_array(uint64_t mesh, const EngineOffsets &off, uint64_t &out_arr, int32_t &out_cnt) {
+    if (g_bone_arr_rel != 0) {
+        uint64_t addr = static_cast<uint64_t>(static_cast<int64_t>(mesh + off.bone_arr_off) + g_bone_arr_rel);
+        uint64_t arr = clean_ptr(read_val<uint64_t>(addr));
+        int32_t cnt = read_val<int32_t>(addr + 8ULL);
+        if (is_valid_ptr(arr) && cnt >= 12 && cnt <= 128) {
+            out_arr = arr;
+            out_cnt = cnt;
+            return true;
+        }
+    }
+
+    for (int32_t d = -0x40; d <= 0x60; d += 0x8) {
+        uint64_t addr = static_cast<uint64_t>(static_cast<int64_t>(mesh + off.bone_arr_off) + d);
+        uint64_t arr = clean_ptr(read_val<uint64_t>(addr));
+        int32_t cnt = read_val<int32_t>(addr + 8ULL);
+        if (is_valid_ptr(arr) && cnt >= 12 && cnt <= 128) {
+            g_bone_arr_rel = d;
+            out_arr = arr;
+            out_cnt = cnt;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool project_bone_bounded(const float vmat[16], float half_w, float half_h,
+                                 uint64_t bone_arr, int32_t bone_cnt, const FTransform &c2w,
+                                 int idx, float min_x, float max_x, float min_y, float max_y,
+                                 float &out_x, float &out_y) {
+    Vec3 bw{};
+    float sx = 0.0f, sy = 0.0f, bd = 0.0f;
+    if (!read_bone_world(bone_arr, bone_cnt, c2w, idx, bw)) return false;
+    if (!w2s_project(vmat, bw, half_w, half_h, sx, sy, bd)) return false;
+    float pad_x = (max_x - min_x) * 0.45f + 24.0f;
+    float pad_y = (max_y - min_y) * 0.12f + 16.0f;
+    if (sx < min_x - pad_x || sx > max_x + pad_x || sy < min_y - pad_y || sy > max_y + pad_y) {
+        return false;
+    }
+    out_x = sx;
+    out_y = sy;
+    return true;
+}
+
 static void draw_bone_chain(GlRenderer &glr, const float vmat[16], float half_w, float half_h,
                             uint64_t bone_arr, int32_t bone_cnt, const FTransform &c2w,
                             const int *indices, int count,
+                            float min_x, float max_x, float min_y, float max_y,
                             float r, float g, float b, float a) {
     float prev_x = 0.0f, prev_y = 0.0f;
     bool has_prev = false;
     for (int i = 0; i < count; ++i) {
-        Vec3 bw{};
-        float bsx = 0.0f, bsy = 0.0f, bd = 0.0f;
-        if (read_bone_world(bone_arr, bone_cnt, c2w, indices[i], bw) &&
-            w2s_project(vmat, bw, half_w, half_h, bsx, bsy, bd)) {
+        float bsx = 0.0f, bsy = 0.0f;
+        if (project_bone_bounded(vmat, half_w, half_h, bone_arr, bone_cnt, c2w, indices[i],
+                                 min_x, max_x, min_y, max_y, bsx, bsy)) {
             if (has_prev) {
                 glr.draw_line(prev_x, prev_y, bsx, bsy, r, g, b, a);
             }
@@ -566,37 +641,29 @@ static void draw_bone_chain(GlRenderer &glr, const float vmat[16], float half_w,
     }
 }
 
-static bool resolve_bone_array(uint64_t mesh, const EngineOffsets &off, uint64_t &out_arr, int32_t &out_cnt) {
-    const int64_t deltas[] = {0, -0x10, 0x10, 0x20, -0x20, 0x30};
-    for (int64_t d : deltas) {
-        uint64_t arr = clean_ptr(read_val<uint64_t>(static_cast<uint64_t>(static_cast<int64_t>(mesh + off.bone_arr_off) + d)));
-        int32_t cnt = read_val<int32_t>(static_cast<uint64_t>(static_cast<int64_t>(mesh + off.bone_cnt_off) + d));
-        if (is_valid_ptr(arr) && cnt >= 10 && cnt <= 256) {
-            out_arr = arr;
-            out_cnt = cnt;
-            return true;
-        }
-    }
-    return false;
-}
-
 static void draw_full_body_skeleton(GlRenderer &glr, const float vmat[16], float half_w, float half_h,
-                                    uint64_t mesh, const EngineOffsets &off, const FTransform &c2w) {
+                                    uint64_t mesh, const EngineOffsets &off, const FTransform &c2w,
+                                    float left_x, float right_x, float top_y, float bot_y) {
     uint64_t bone_arr = 0;
     int32_t bone_cnt = 0;
     if (!resolve_bone_array(mesh, off, bone_arr, bone_cnt)) return;
 
     static const int kSpineHead[] = {0, 1, 2, 4, 5, 6, 8};
-    static const int kLeftArm[]   = {5, 11, 12, 13, 14};
-    static const int kRightArm[]  = {5, 17, 18, 19, 20};
-    static const int kLeftLeg[]   = {0, 22, 23, 24, 25};
-    static const int kRightLeg[]  = {0, 26, 27, 28, 29};
+    static const int kLeftArm[]   = {5, 11, 12, 13};
+    static const int kRightArm[]  = {5, 17, 18, 19};
+    static const int kLeftLeg[]   = {0, 22, 23, 24};
+    static const int kRightLeg[]  = {0, 26, 27, 28};
 
-    draw_bone_chain(glr, vmat, half_w, half_h, bone_arr, bone_cnt, c2w, kSpineHead, 7, 1.0f, 0.90f, 0.20f, 0.95f);
-    draw_bone_chain(glr, vmat, half_w, half_h, bone_arr, bone_cnt, c2w, kLeftArm,   5, 0.35f, 0.90f, 1.00f, 0.92f);
-    draw_bone_chain(glr, vmat, half_w, half_h, bone_arr, bone_cnt, c2w, kRightArm,  5, 0.35f, 0.90f, 1.00f, 0.92f);
-    draw_bone_chain(glr, vmat, half_w, half_h, bone_arr, bone_cnt, c2w, kLeftLeg,   5, 0.85f, 0.70f, 1.00f, 0.92f);
-    draw_bone_chain(glr, vmat, half_w, half_h, bone_arr, bone_cnt, c2w, kRightLeg,  5, 0.85f, 0.70f, 1.00f, 0.92f);
+    draw_bone_chain(glr, vmat, half_w, half_h, bone_arr, bone_cnt, c2w, kSpineHead, 7,
+                    left_x, right_x, top_y, bot_y, 1.0f, 0.90f, 0.25f, 0.90f);
+    draw_bone_chain(glr, vmat, half_w, half_h, bone_arr, bone_cnt, c2w, kLeftArm, 4,
+                    left_x, right_x, top_y, bot_y, 0.40f, 0.90f, 1.00f, 0.88f);
+    draw_bone_chain(glr, vmat, half_w, half_h, bone_arr, bone_cnt, c2w, kRightArm, 4,
+                    left_x, right_x, top_y, bot_y, 0.40f, 0.90f, 1.00f, 0.88f);
+    draw_bone_chain(glr, vmat, half_w, half_h, bone_arr, bone_cnt, c2w, kLeftLeg, 4,
+                    left_x, right_x, top_y, bot_y, 0.85f, 0.72f, 1.00f, 0.88f);
+    draw_bone_chain(glr, vmat, half_w, half_h, bone_arr, bone_cnt, c2w, kRightLeg, 4,
+                    left_x, right_x, top_y, bot_y, 0.85f, 0.72f, 1.00f, 0.88f);
 }
 
 int main(int argc, char **argv) {
@@ -749,6 +816,9 @@ int main(int argc, char **argv) {
     if (!glr.init(sw, sh)) { printf("[ERR] GLES2 init failed\n"); close(g_drv_fd); return 1; }
 
     uint64_t mod_base = 0;
+    uint64_t cached_local_pawn = 0;
+    uint64_t cached_cam_mgr = 0;
+    int pc_rescan_tick = 0;
     time_t last_log = 0;
 
     while (g_running) {
@@ -756,8 +826,13 @@ int main(int argc, char **argv) {
             g_tgt_pid = find_pid(target_pkg);
             mod_base = 0;
             g_c2w_offset = 0;
+            g_bone_arr_rel = 0;
+            cached_local_pawn = 0;
+            cached_cam_mgr = 0;
+            pc_rescan_tick = 0;
             memset(g_fn_cache, 0, sizeof(g_fn_cache));
             memset(g_actor_cache, 0, sizeof(g_actor_cache));
+            memset(g_vis_cache, 0, sizeof(g_vis_cache));
             if (g_tgt_pid > 0) {
                 kdisp_mod_req m2{}; m2.pid = g_tgt_pid;
                 strncpy(m2.name, "libUE4.so", sizeof(m2.name) - 1);
@@ -804,33 +879,41 @@ int main(int argc, char **argv) {
             uint64_t actors = is_valid_ptr(level) ? read_val<uint64_t>(level + off.actors_off) : 0;
             actor_count = is_valid_ptr(level) ? read_val<int32_t>(level + off.actor_cnt_off) : 0;
 
-            uint64_t local_pawn = 0;
-            Vec3 cam_loc{0.0f, 0.0f, 0.0f};
-            Rot3 cam_rot{0.0f, 0.0f, 0.0f};
-            bool has_cam = false;
+            int read_n = actor_count;
+            if (read_n > kMaxActorsRead) read_n = kMaxActorsRead;
 
-            if (is_valid_ptr(gnames) && is_valid_ptr(actors) && actor_count > 0 && actor_count <= 15000) {
-                for (int i = 0; i < actor_count; ++i) {
-                    uint64_t act = clean_ptr(read_val<uint64_t>(actors + static_cast<uint64_t>(i) * 8ULL));
-                    if (!is_valid_ptr(act)) continue;
-                    uint32_t fid = read_val<uint32_t>(act + off.fname_id_off);
-                    if (classify_actor_id(gnames, fid) == ENT_PC) {
-                        local_pawn = clean_ptr(read_val<uint64_t>(act + off.ack_pawn_off));
-                        uint64_t cam_mgr = read_val<uint64_t>(act + off.cam_mgr_off);
-                        if (is_valid_ptr(cam_mgr)) {
-                            has_cam = read_mem(cam_mgr + off.cam_loc_off, &cam_loc, sizeof(cam_loc));
-                            read_mem(cam_mgr + off.cam_rot_off, &cam_rot, sizeof(cam_rot));
+            if (is_valid_ptr(gnames) && is_valid_ptr(actors) && read_n > 0 &&
+                read_mem(actors, g_actor_ptrs, static_cast<uint32_t>(read_n * 8))) {
+                if (!is_valid_ptr(cached_cam_mgr) || (pc_rescan_tick % 45) == 0) {
+                    cached_local_pawn = 0;
+                    cached_cam_mgr = 0;
+                    for (int i = 0; i < read_n; ++i) {
+                        uint64_t act = clean_ptr(g_actor_ptrs[i]);
+                        if (!is_valid_ptr(act)) continue;
+                        uint32_t fid = read_val<uint32_t>(act + off.fname_id_off);
+                        if (classify_actor_id(gnames, fid) == ENT_PC) {
+                            cached_local_pawn = clean_ptr(read_val<uint64_t>(act + off.ack_pawn_off));
+                            cached_cam_mgr = clean_ptr(read_val<uint64_t>(act + off.cam_mgr_off));
+                            break;
                         }
-                        break;
                     }
                 }
+                ++pc_rescan_tick;
 
-                int32_t local_team = is_valid_ptr(local_pawn) ? read_team_id_any(local_pawn, off) : 0;
+                Vec3 cam_loc{0.0f, 0.0f, 0.0f};
+                Rot3 cam_rot{0.0f, 0.0f, 0.0f};
+                bool has_cam = false;
+                if (is_valid_ptr(cached_cam_mgr)) {
+                    has_cam = read_mem(cached_cam_mgr + off.cam_loc_off, &cam_loc, sizeof(cam_loc));
+                    read_mem(cached_cam_mgr + off.cam_rot_off, &cam_rot, sizeof(cam_rot));
+                }
+
+                int32_t local_team = is_valid_ptr(cached_local_pawn) ? read_team_id_any(cached_local_pawn, off) : 0;
 
                 if (has_vmat) {
-                    for (int i = 0; i < actor_count; ++i) {
-                        uint64_t act = clean_ptr(read_val<uint64_t>(actors + static_cast<uint64_t>(i) * 8ULL));
-                        if (!is_valid_ptr(act) || act == local_pawn) continue;
+                    for (int i = 0; i < read_n; ++i) {
+                        uint64_t act = clean_ptr(g_actor_ptrs[i]);
+                        if (!is_valid_ptr(act) || act == cached_local_pawn) continue;
 
                         uint32_t fid = read_val<uint32_t>(act + off.fname_id_off);
                         uint8_t kind = classify_actor_id(gnames, fid);
@@ -859,10 +942,10 @@ int main(int argc, char **argv) {
 
                         float last_submit = read_val<float>(mesh + off.last_submit_off);
                         float last_render = read_val<float>(mesh + off.last_render_off);
-                        bool is_vis = (last_render > 0.0f) && (last_submit > 0.0f) &&
-                                      (fabsf(last_submit - last_render) < 0.015f);
+                        bool raw_vis = (last_render > 0.0f) && (last_submit > 0.0f) &&
+                                       (fabsf(last_submit - last_render) < 0.025f);
+                        bool is_vis = get_smoothed_vis(act, raw_vis);
 
-                        // Green when open/visible, Red when behind cover/occluded
                         float cr = is_vis ? 0.15f : 1.0f;
                         float cg = is_vis ? 1.0f  : 0.22f;
                         float cb = is_vis ? 0.35f : 0.22f;
@@ -924,7 +1007,8 @@ int main(int argc, char **argv) {
                         uint32_t c2w_off = resolve_c2w_offset(mesh, pos);
                         FTransform c2w{};
                         if (cfg.draw_bones && c2w_off != 0 && read_mem(mesh + c2w_off, &c2w, sizeof(c2w))) {
-                            draw_full_body_skeleton(glr, vmat, half_w, half_h, mesh, off, c2w);
+                            draw_full_body_skeleton(glr, vmat, half_w, half_h, mesh, off, c2w,
+                                                    left_x, right_x, top_y, bot_y);
                         }
 
                         if (cfg.draw_labels) {
