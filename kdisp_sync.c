@@ -16,11 +16,10 @@
 #include <linux/types.h>
 #include <linux/uaccess.h>
 #include <linux/uidgid.h>
-#include <linux/list.h>
-#include <linux/kobject.h>
 
-#define KDISP_DEV_NAME "kdisp_sync"
-#define KDISP_MAX_READ 4096
+#define KDISP_DEV_NAME  "kdisp_sync"
+#define KDISP_MAX_READ  4096
+#define KDISP_FAST_BUF  512
 
 struct kdisp_read_req {
     __s32 pid;
@@ -36,20 +35,22 @@ struct kdisp_mod_req {
     char name[64];
 };
 
-#define KDISP_IOC_MAGIC 'K'
+#define KDISP_IOC_MAGIC    'K'
 #define KDISP_IOC_READ_MEM _IOWR(KDISP_IOC_MAGIC, 1, struct kdisp_read_req)
 #define KDISP_IOC_MOD_BASE _IOWR(KDISP_IOC_MAGIC, 2, struct kdisp_mod_req)
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("gki-lab");
-MODULE_DESCRIPTION("Private Read-Only GKI Memory Driver");
-MODULE_VERSION("1.0");
+MODULE_DESCRIPTION("Clean Read-Only GKI Memory Driver");
+MODULE_VERSION("2.0");
 
 static long kdisp_read_memory(struct kdisp_read_req *req)
 {
     struct pid *pid_struct;
     struct task_struct *task;
-    void *kbuf;
+    uint8_t fast_buf[KDISP_FAST_BUF];
+    void *kbuf = fast_buf;
+    bool allocated = false;
     int copied;
     long ret = 0;
 
@@ -66,10 +67,13 @@ static long kdisp_read_memory(struct kdisp_read_req *req)
     if (!task)
         return -ESRCH;
 
-    kbuf = kmalloc(req->size, GFP_KERNEL);
-    if (!kbuf) {
-        put_task_struct(task);
-        return -ENOMEM;
+    if (req->size > KDISP_FAST_BUF) {
+        kbuf = kmalloc(req->size, GFP_KERNEL);
+        if (!kbuf) {
+            put_task_struct(task);
+            return -ENOMEM;
+        }
+        allocated = true;
     }
 
     copied = access_process_vm(task, (unsigned long)req->addr, kbuf,
@@ -81,7 +85,8 @@ static long kdisp_read_memory(struct kdisp_read_req *req)
         ret = -EFAULT;
     }
 
-    kfree(kbuf);
+    if (allocated)
+        kfree(kbuf);
     put_task_struct(task);
     return ret;
 }
@@ -122,8 +127,8 @@ static long kdisp_get_module_base(struct kdisp_mod_req *req)
             const char *fname =
                 (const char *)vma->vm_file->f_path.dentry->d_name.name;
             if (strcmp(fname, req->name) == 0) {
-                base = (__u64)vma->vm_start;
-                break;
+                if (!base || (__u64)vma->vm_start < base)
+                    base = (__u64)vma->vm_start;
             }
         }
     }
@@ -179,13 +184,7 @@ static struct miscdevice kdisp_misc = {
 
 static int __init kdisp_init(void)
 {
-	int ret = misc_register(&kdisp_misc);
-	if (ret)
-		return ret;
-
-	list_del_init(&THIS_MODULE->list);
-	kobject_del(&THIS_MODULE->mkobj.kobj);
-	return 0;
+    return misc_register(&kdisp_misc);
 }
 
 static void __exit kdisp_exit(void)
